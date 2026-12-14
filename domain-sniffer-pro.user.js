@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Domain Sniffer Pro — сбор доменов + детектор блокировок (РФ)
 // @namespace    http://tampermonkey.net/
-// @version      4.16
+// @version      4.17
 // @description  Сбор доменов/поддоменов + блокировки (реестр, DPI, IP, ~16-20КБ) + маршрут (прокси/напрямую, Clash API) + региональная проверка по РФ через cheburcheck.ru (SNI/ТСПУ/DNS/CDN-блок по регионам)
 // @match        *://*/*
 // @run-at       document-start
@@ -1307,16 +1307,33 @@
     const actionRow = document.createElement('div');
     Object.assign(actionRow.style, { display: 'flex', gap: '5px', marginBottom: '8px', flexWrap: 'wrap' });
 
+    // отключаем браузерное автозаполнение и менеджеры паролей: без настоящего type="password"
+    // и с явными ignore-атрибутами ни сайт, ни панель не воспринимаются как форма логина
+    const noAutofill = (el, name) => {
+      if (el.tagName === 'INPUT') el.type = 'text';
+      el.name = name;
+      el.autocomplete = 'off';
+      el.spellcheck = false;
+      el.setAttribute('autocorrect', 'off');
+      el.setAttribute('autocapitalize', 'off');
+      el.setAttribute('data-lpignore', 'true');
+      el.setAttribute('data-1p-ignore', 'true');
+      el.setAttribute('data-bwignore', 'true');
+      el.setAttribute('data-form-type', 'other');
+      el.setAttribute('aria-autocomplete', 'none');
+      return el;
+    };
+
     // настройки подключения к Clash API
     const settings = document.createElement('div');
     Object.assign(settings.style, { display: 'none', marginTop: '10px', borderTop: '1px solid var(--border-soft)', paddingTop: '10px', flex: '0 1 auto', minHeight: '80px', overflowY: 'auto' });
-    const urlIn = document.createElement('input');
+    const urlIn = noAutofill(document.createElement('input'), '__dsnf3_clash_url');
     urlIn.placeholder = 'Clash API, напр. http://192.168.1.1:9090';
     Object.assign(urlIn.style, { display: 'block', width: '100%', boxSizing: 'border-box', background: 'var(--list)', border: '1px solid var(--border-soft)', borderRadius: '8px', color: 'var(--txt)', font: 'inherit', fontSize: '11px', padding: '5px 8px', marginBottom: '6px' });
-    const secIn = document.createElement('input');
+    const secIn = noAutofill(document.createElement('input'), '__dsnf3_clash_sec');
     secIn.placeholder = 'секрет (если задан на роутере)';
-    secIn.type = 'password';
-    Object.assign(secIn.style, { display: 'block', width: '100%', boxSizing: 'border-box', background: 'var(--list)', border: '1px solid var(--border-soft)', borderRadius: '8px', color: 'var(--txt)', font: 'inherit', fontSize: '11px', padding: '5px 8px', marginBottom: '6px' });
+    // визуальная маскировка вместо type="password", чтобы менеджеры паролей не автозаполняли поля на сайтах
+    Object.assign(secIn.style, { display: 'block', width: '100%', boxSizing: 'border-box', background: 'var(--list)', border: '1px solid var(--border-soft)', borderRadius: '8px', color: 'var(--txt)', font: 'inherit', fontSize: '11px', padding: '5px 8px', marginBottom: '6px', webkitTextSecurity: 'disc' });
     const applyBtn = mkBtn('Подключить', 'Проверить адрес и подключиться');
     const setStat = document.createElement('span');
     Object.assign(setStat.style, { fontSize: '10px', color: 'var(--muted)', marginLeft: '6px' });
@@ -1344,7 +1361,7 @@
     const igLabel = document.createElement('div');
     igLabel.textContent = 'Игнор-лист — домены по маскам не собирать вовсе:';
     Object.assign(igLabel.style, { fontSize: '10px', color: 'var(--muted)', margin: '12px 0 4px' });
-    const igTa = document.createElement('textarea');
+    const igTa = noAutofill(document.createElement('textarea'), '__dsnf3_ignore');
     igTa.rows = 3;
     igTa.placeholder = '*.doubleclick.net\nads.*\n*betting*';
     Object.assign(igTa.style, { display: 'block', width: '100%', boxSizing: 'border-box', background: 'var(--list)', border: '1px solid var(--border-soft)', borderRadius: '8px', color: 'var(--txt)', font: 'inherit', fontSize: '11px', padding: '5px 8px', resize: 'vertical' });
@@ -1439,7 +1456,7 @@
 
     // живой поиск по доменам
     let query = '';
-    const searchIn = document.createElement('input');
+    const searchIn = noAutofill(document.createElement('input'), '__dsnf3_search');
     searchIn.placeholder = 'Поиск по доменам…';
     searchIn.title = 'Живой фильтр: показываются домены, содержащие введённый текст (Esc — очистить)';
     Object.assign(searchIn.style, { display: 'block', width: '100%', boxSizing: 'border-box', background: 'var(--list)', border: '1px solid var(--border-soft)', borderRadius: '999px', color: 'var(--txt)', font: 'inherit', fontSize: '11px', padding: '5px 12px', outline: 'none', marginBottom: '8px' });
