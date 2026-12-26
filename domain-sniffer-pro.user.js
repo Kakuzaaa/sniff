@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Domain Sniffer Pro — сбор доменов + детектор блокировок (РФ)
 // @namespace    http://tampermonkey.net/
-// @version      4.18
+// @version      4.19
 // @description  Сбор доменов/поддоменов + блокировки (реестр, DPI, IP, ~16-20КБ) + маршрут (прокси/напрямую, Clash API) + региональная проверка по РФ через cheburcheck.ru (SNI/ТСПУ/DNS/CDN-блок по регионам)
 // @match        *://*/*
 // @run-at       document-start
@@ -9,6 +9,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_setClipboard
 // @grant        unsafeWindow
 // @connect      cheburcheck.ru
 // @connect      antifilter.download
@@ -162,6 +164,8 @@
   const gmGet = (k, d) => { try { return typeof GM_getValue === 'function' ? GM_getValue(k, d) : d; } catch { return d; } };
   const gmSet = (k, v) => { try { if (typeof GM_setValue === 'function') { GM_setValue(k, v); return true; } } catch {} return false; };
   const gmDel = (k) => { try { if (typeof GM_deleteValue === 'function') GM_deleteValue(k); else gmSet(k, undefined); } catch {} };
+  const gmList = () => { try { return typeof GM_listValues === 'function' ? (GM_listValues() || []) : []; } catch { return []; } };
+  const gmClip = (t) => { try { if (typeof GM_setClipboard === 'function') { GM_setClipboard(String(t), 'text'); return true; } } catch {} return false; };
 
   // строки из внешних источников: только текст, с ограничением длины и без управляющих символов
   const cleanStr = (v, n) => {
@@ -184,8 +188,8 @@
     let settled = false, req = null;
     const done = (v) => { if (settled) return; settled = true; clearTimeout(guard); res(v); };
     const guard = setTimeout(() => {
-      try { if (req && typeof req.abort === 'function') req.abort(); } catch {}
       done({ ok: false, err: 'timeout' });
+      try { if (req && typeof req.abort === 'function') req.abort(); } catch {}
     }, timeout + 1500);
     const opts = Object.assign({
       method: 'GET', timeout,
@@ -193,7 +197,7 @@
         const status = r && typeof r.status === 'number' ? r.status : 0;
         const text = (r && typeof r.responseText === 'string') ? r.responseText : '';
         if (text.length > maxBytes) return done({ ok: false, err: 'ответ слишком большой', status });
-        if (status && (status < 200 || status >= 400)) return done({ ok: false, err: 'HTTP ' + status, status, r });
+        if (status < 200 || status >= 400) return done({ ok: false, err: 'HTTP ' + status, status, r });
         done({ ok: true, r, status });
       },
       onerror: (e) => done({ ok: false, err: 'network error' }),
@@ -220,14 +224,35 @@
   let hostLimitHit = false;
   let uiOpen = false, uiHidden = false, uiInited = false, uiHost = null, uiShadow = null;
 
-  // пользовательский игнор-лист (маски с *) и режим сбора ссылок со страницы
-  const parseIgnore = (txt) => String(txt || '').split('\n').map((l) => l.trim().toLowerCase()).filter((l) => l && !l.startsWith('#'));
+  // пользовательский игнор-лист (маски с *, прекомпиляция RegExp + поддержка IDN)
+  const toAsciiHost = (s) => {
+    if (!s || /^[\x00-\x7f]+$/.test(s)) return s;
+    try { return new URL('http://' + s).hostname; } catch { return s; }
+  };
+  const parseIgnore = (txt) => {
+    const out = [];
+    for (let l of String(txt || '').split('\n')) {
+      l = l.trim().toLowerCase().replace(/\.+$/, '');
+      if (!l || l.startsWith('#')) continue;
+      if (l.indexOf('*') === -1) {
+        const a = toAsciiHost(l);
+        out.push({ exact: a, re: null });
+      } else {
+        const norm = l.replace(/\*+/g, '*').split('*').map((p) => {
+          const seg = p && !/^[\x00-\x7f]+$/.test(p) ? toAsciiHost(p.replace(/^\.+|\.+$/g, '')) : p;
+          const pref = p.startsWith('.') && seg && !seg.startsWith('.') ? '.' : '';
+          const suff = p.endsWith('.') && seg && !seg.endsWith('.') ? '.' : '';
+          return (pref + seg + suff).replace(/[.+?^${}()|[\]\\]/g, '\\$&');
+        }).join('.*');
+        try { out.push({ exact: '', re: new RegExp('^' + norm + '$') }); } catch {}
+      }
+    }
+    return out;
+  };
   const ignoreMatch = (host, arr) => {
     for (const m of arr) {
-      if (m.indexOf('*') === -1) { if (host === m || host.endsWith('.' + m)) return true; }
-      else {
-        try { if (new RegExp('^' + m.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$').test(host)) return true; } catch {}
-      }
+      if (m.re) { if (m.re.test(host)) return true; }
+      else if (m.exact && (host === m.exact || host.endsWith('.' + m.exact))) return true;
     }
     return false;
   };
@@ -301,13 +326,17 @@
       return { n: nonce, d: data, m: bridgeTag(BRIDGE_KEY, nonce, data) };
     } catch { return null; }
   };
+  const seenNonces = new Set();
   const bridgeOpen = (msg) => {
     try {
       if (!msg || typeof msg !== 'object') return null;
       const { n, d, m } = msg;
       if (typeof n !== 'string' || typeof d !== 'string' || typeof m !== 'string') return null;
-      if (n.length > 32 || d.length > 256 * 1024 || m.length > 64) return null;
+      if (n.length < 8 || n.length > 32 || d.length > 256 * 1024 || m.length > 64) return null;
+      if (seenNonces.has(n)) return null; // защита от replay перехваченного пакета
       if (m !== bridgeTag(BRIDGE_KEY, n, d)) return null;
+      seenNonces.add(n);
+      if (seenNonces.size > 2000) { const first = seenNonces.values().next().value; seenNonces.delete(first); }
       const arr = JSON.parse(streamXor(atob(d), BRIDGE_KEY, n));
       return Array.isArray(arr) ? arr : null;
     } catch { return null; }
@@ -330,16 +359,16 @@
   const scheduleSend = () => { if (sendTimer) return; sendTimer = setTimeout(() => { sendTimer = 0; flushSend(); }, 700); };
 
   const INTERNAL_NAME_RE = /(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$/i;
-  const addHost = (rawHost, src, rec0) => {
+  const HOST_RE = /^[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9_-]{0,61}[a-z0-9])?)+$/;
+  const addHost = (rawHost, src, rec0, silentSave) => {
     if (paused) return false;
     src = src === 'dom' ? 'dom' : 'net'; // по умолчанию считаем трафиком
-    const host = String(rawHost || '').toLowerCase().trim().replace(/\.+$/, '');
+    const host = toAsciiHost(String(rawHost || '').toLowerCase().trim().replace(/\.+$/, ''));
     if (!host || host.length > 253) return false;
     if (host === 'localhost' || INTERNAL_NAME_RE.test(host)) return false; // локальные/служебные имена не проверяем
     if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) return false;          // IPv4 — не домен
     if (host.includes(':') || host.includes('[')) return false;      // IPv6
-    if (!/^[a-z0-9._-]+$/.test(host)) return false;                  // посторонние символы
-    if (!host.includes('.')) return false;                           // односоставные имена (интранет)
+    if (!HOST_RE.test(host)) return false;                           // строгая проверка меток (без .foo / a..b / -foo)
     if (IGNORE.arr.length && ignoreMatch(host, IGNORE.arr)) return false; // пользовательский игнор-лист: не собирать вовсе
     if (src === 'dom' && (!rec0 || !rec0.net)) {                     // режим сбора ссылок (для восстановленных net-доменов не применяется)
       if (LINKMODE === 'off') return false;
@@ -351,7 +380,8 @@
       rec[src] = true;
       if (!rec0 && had) return false;
       if (!isTop) { const prev = pendingSend.get(host); if (prev !== 'net') pendingSend.set(host, src); scheduleSend(); }
-      scheduleSave(); renderSoon();
+      if (!silentSave) scheduleSave();
+      renderSoon();
       return false;
     }
     if (domains.size >= CFG.limits.maxHosts) { hostLimitHit = true; return false; }
@@ -361,22 +391,23 @@
       if (prev !== 'net') pendingSend.set(host, src);
       scheduleSend();
     }
-    scheduleSave(); renderSoon();
+    if (!silentSave) scheduleSave();
+    renderSoon();
     return true;
   };
 
-  const addUrl = (raw, src) => {
+  const addUrl = (raw, src, base) => {
     if (paused) return;
     if (raw && typeof raw === 'object' && typeof raw.href === 'string') raw = raw.href;
     if (!raw || typeof raw !== 'string') return;
     const s = raw.trim();
-    if (!s || s.length > 8192) return;
+    if (!s || s.length > 8192 || /^(?:data|javascript|mailto|tel|about|blob):/i.test(s)) return;
     try {
-      const u = new URL(s, baseHref());
+      const u = new URL(s, base || baseHref());
       if (u.protocol === 'http:' || u.protocol === 'https:' || u.protocol === 'ws:' || u.protocol === 'wss:') { addHost(u.hostname, src); return; }
-      // stun:/turn: пишутся без «//», URL их не парсит — вытаскиваем вручную (учитываем user:pass@)
+      // stun:/turn: пишутся без «//», URL их не парсит — вытаскиваем вручную (учитываем user:pass@ и ;transport=)
       if (/^(stun|stuns|turn|turns):/i.test(u.protocol)) {
-        const m = /^[a-z]+:(?:\/\/)?(?:[^@/?#]+@)?(\[[^\]]+\]|[^/:?#]+)/i.exec(s);
+        const m = /^[a-z]+:(?:\/\/)?(?:[^@/?#;]+@)?(\[[^\]]+\]|[^/:?#;]+)/i.exec(s);
         if (m && m[1] && m[1][0] !== '[') addHost(m[1], src);
       }
     } catch {}
@@ -400,10 +431,13 @@
 
   // ────────────────── ПЕРЕХВАТ ЗАПРОСОВ (в контексте страницы) ──────────────────
   // В Chromium используем Proxy: сохраняются name/length/статика, new.target и запрет вызова без new.
-  // В Firefox exportFunction не умеет проксировать конструкторы — там остаются обычные шимы.
+  // В Firefox exportFunction создаёт не-конструкторную обёртку без prototype/констант (WebSocket.OPEN),
+  // поэтому в Firefox патчим только обычные методы (fetch/XHR/sendBeacon), не ломая конструкторы.
   const PATCH_PROXY = (() => { try { return typeof exportFunction !== 'function' && typeof Proxy === 'function'; } catch { return false; } })();
+  let pagePatched = false;
   const patchPage = () => {
-    try { if (Object.prototype.hasOwnProperty.call(uw, '__dsnf3__')) return; } catch {}
+    if (pagePatched) return;
+    pagePatched = true;
     try {
       const of_ = uw.fetch;
       if (typeof of_ === 'function') {
@@ -425,43 +459,38 @@
           : toPage(function (_, url) { onOpen([_, url]); return oo.apply(this, arguments); });
       }
     } catch {}
-    const makeCtor = (Orig, extract, label) => {
-      if (PATCH_PROXY) {
-        return new Proxy(Orig, {
-          construct(target, args, newTarget) { try { extract(args); } catch {} return Reflect.construct(target, args, newTarget); },
-          apply() { throw new TypeError("Failed to construct '" + label + "': Please use the 'new' operator"); },
-        });
-      }
-      const shim = function () {
-        try { extract(arguments); } catch {}
-        const nt = new.target;
-        return Reflect.construct(Orig, Array.prototype.slice.call(arguments), nt && nt !== shim ? nt : Orig);
-      };
-      try { Object.setPrototypeOf(shim, Orig); } catch {}
-      shim.prototype = Orig.prototype;
-      return shim;
-    };
-    try {
-      const OW = uw.WebSocket;
-      if (typeof OW === 'function') uw.WebSocket = toPage(makeCtor(OW, (args) => addUrl(args[0]), 'WebSocket'));
-    } catch {}
-    try {
-      const OE = uw.EventSource;
-      if (typeof OE === 'function') uw.EventSource = toPage(makeCtor(OE, (args) => addUrl(args[0]), 'EventSource'));
-    } catch {}
-    try {
-      const patchRtc = (prop) => {
-        const Orig = uw[prop];
-        if (typeof Orig !== 'function') return;
-        const fn = makeCtor(Orig, (args) => {
-          const cfg = args[0];
-          ((cfg && cfg.iceServers) || []).forEach((sv) => [].concat((sv && sv.urls) || []).forEach((u) => addUrl(u)));
-        }, 'RTCPeerConnection');
-        uw[prop] = toPage(fn);
-      };
-      patchRtc('RTCPeerConnection');
-      patchRtc('webkitRTCPeerConnection');
-    } catch {}
+    if (PATCH_PROXY) {
+      const makeCtor = (Orig, extract, label) => new Proxy(Orig, {
+        construct(target, args, newTarget) { try { extract(args); } catch {} return Reflect.construct(target, args, newTarget); },
+        apply() { throw new TypeError("Failed to construct '" + label + "': Please use the 'new' operator"); },
+      });
+      try {
+        const OW = uw.WebSocket;
+        if (typeof OW === 'function') uw.WebSocket = makeCtor(OW, (args) => addUrl(args[0]), 'WebSocket');
+      } catch {}
+      try {
+        const OE = uw.EventSource;
+        if (typeof OE === 'function') uw.EventSource = makeCtor(OE, (args) => addUrl(args[0]), 'EventSource');
+      } catch {}
+      try {
+        const extractRtc = (cfg) => {
+          ((cfg && cfg.iceServers) || []).forEach((sv) => [].concat((sv && (sv.urls || sv.url)) || []).forEach((u) => addUrl(u)));
+        };
+        const patchRtc = (prop) => {
+          const Orig = uw[prop];
+          if (typeof Orig !== 'function') return;
+          uw[prop] = makeCtor(Orig, (args) => extractRtc(args[0]), 'RTCPeerConnection');
+          const osc = Orig.prototype && Orig.prototype.setConfiguration;
+          if (typeof osc === 'function') {
+            Orig.prototype.setConfiguration = new Proxy(osc, {
+              apply(t, thisArg, args) { try { extractRtc(args[0]); } catch {} return Reflect.apply(t, thisArg, args); },
+            });
+          }
+        };
+        patchRtc('RTCPeerConnection');
+        patchRtc('webkitRTCPeerConnection');
+      } catch {}
+    }
     try {
       const NP = Object.getPrototypeOf(uw.navigator);
       const ob = NP && NP.sendBeacon;
@@ -472,7 +501,6 @@
           : toPage(function (u, d) { onBeacon([u, d]); return ob.call(this, u, d); });
       }
     } catch {}
-    try { Object.defineProperty(uw, '__dsnf3__', { value: true, configurable: true, enumerable: false }); } catch { try { uw.__dsnf3__ = true; } catch {} }
   };
 
   // ────────────────── СЕТЕВОЙ БУФЕР БРАУЗЕРА ──────────────────
@@ -497,18 +525,26 @@
 
   // ────────────────── СКАН DOM И CSS (пакетно, с бюджетом времени) ──────────────────
   const URL_RE = /url\(\s*['"]?([^'")\s]+)['"]?\s*\)/gi;
-  const IMPORT_RE = /@import\s+(?:url\(\s*)?['"]([^'"]+)['"]/gi;
-  const cssTextUrls = (txt) => {
+  const IMPORT_RE = /@import\s+(?:url\(\s*)?(?:['"]([^'"]+)['"]|([^'"\s);]+))/gi;
+  const cssTextUrls = (txt, base) => {
     if (!txt || paused) return;
     const s = String(txt).slice(0, 512 * 1024);
     URL_RE.lastIndex = 0; let m, n = 0;
-    while ((m = URL_RE.exec(s)) && n++ < 2000) { try { addUrl(m[1].slice(0, 4096), 'dom'); } catch {} }
+    while ((m = URL_RE.exec(s)) && n++ < 2000) {
+      const u = m[1];
+      if (!u || /^data:/i.test(u)) continue;
+      try { addUrl(u.slice(0, 4096), 'dom', base); } catch {}
+    }
     IMPORT_RE.lastIndex = 0; n = 0;
-    while ((m = IMPORT_RE.exec(s)) && n++ < 2000) { try { addUrl(m[1].slice(0, 4096), 'dom'); } catch {} }
+    while ((m = IMPORT_RE.exec(s)) && n++ < 2000) {
+      const u = m[1] || m[2];
+      if (!u || /^data:/i.test(u)) continue;
+      try { addUrl(u.slice(0, 4096), 'dom', base); } catch {}
+    }
   };
 
   const ATTRS = ['src', 'href', 'data-src', 'data-href', 'poster', 'action', 'formaction', 'data', 'background'];
-  const SEL = '[src],[href],[data-src],[data-href],[poster],[action],[formaction],[data],[srcset],[style]';
+  const SEL = 'style,[src],[href],[data-src],[data-href],[poster],[action],[formaction],[data],[background],[srcset],[imagesrcset],[style],[ping]';
   const scanSrcset = (ss) => {
     if (!ss) return;
     ss = String(ss).slice(0, 8192);
@@ -516,12 +552,18 @@
     while (i < ss.length) {
       while (i < ss.length && /[\s,]/.test(ss[i])) i++;
       if (i >= ss.length) break;
-      if (ss.slice(i, i + 5).toLowerCase() === 'data:') { while (i < ss.length && !/\s/.test(ss[i])) i++; continue; }
+      if (ss.slice(i, i + 5).toLowerCase() === 'data:') {
+        while (i < ss.length && !/\s/.test(ss[i])) i++;
+        while (i < ss.length && ss[i] !== ',') i++;
+        continue;
+      }
       const st = i;
-      while (i < ss.length && !/[\s,]/.test(ss[i])) i++;
-      const u = ss.slice(st, i);
+      while (i < ss.length && !/\s/.test(ss[i])) i++;
+      let u = ss.slice(st, i);
+      const hadComma = u.endsWith(',');
+      if (hadComma) u = u.replace(/,+$/, '');
       if (u) addUrl(u, 'dom');
-      while (i < ss.length && ss[i] !== ',') i++;
+      if (!hadComma) while (i < ss.length && ss[i] !== ',') i++;
     }
   };
   const scanEl = (el) => {
@@ -530,9 +572,22 @@
       const g = (a) => { const v = el.getAttribute && el.getAttribute(a); return typeof v === 'string' ? v.slice(0, 8192) : ''; };
       for (const a of ATTRS) { const v = g(a); if (v) addUrl(v, 'dom'); }
       const ss = g('srcset'); if (ss) scanSrcset(ss);
+      const iss = g('imagesrcset'); if (iss) scanSrcset(iss);
+      const ping = g('ping'); if (ping) ping.split(/\s+/).slice(0, 20).forEach((u) => { if (u) addUrl(u, 'dom'); });
       const st = g('style'); if (st) cssTextUrls(st);
       if (el.tagName === 'STYLE' && el.textContent) cssTextUrls(el.textContent.slice(0, 512 * 1024));
     } catch {}
+  };
+  const scanShadowChildren = (node, budget, depth) => {
+    if (paused || !node || budget.n > budget.max || depth > 5) return;
+    const ch = node.children;
+    if (!ch || !ch.length) return;
+    for (let i = 0; i < ch.length; i++) {
+      if (budget.n++ > budget.max) return;
+      const el = ch[i];
+      if (el.shadowRoot) scanSubtree(el.shadowRoot, budget, depth + 1);
+      if (el.children && el.children.length) scanShadowChildren(el, budget, depth);
+    }
   };
   const scanSubtree = (root, budget, depth) => {
     if (paused || !root || !budget || budget.n > budget.max || depth > 5) return;
@@ -541,7 +596,7 @@
     try { list = root.querySelectorAll ? root.querySelectorAll(SEL) : null; } catch {}
     if (list) for (const el of list) { if (budget.n++ > budget.max) return; scanEl(el); }
     if (root.nodeType === 1 && root.shadowRoot) scanSubtree(root.shadowRoot, budget, depth + 1);
-    if (list) for (const el of list) { if (el.shadowRoot) { if (budget.n++ > budget.max) return; scanSubtree(el.shadowRoot, budget, depth + 1); } }
+    scanShadowChildren(root, budget, depth);
   };
   const scanSheets = () => {
     if (paused) return;
@@ -551,9 +606,10 @@
         let list = null;
         try { list = sh.cssRules; } catch { continue; }
         if (!list) continue;
+        const base = (typeof sh.href === 'string' && sh.href) || baseHref();
         for (const r of list) {
           if (++rules > 5000) return;
-          if (r && r.cssText) cssTextUrls(r.cssText.slice(0, 8192));
+          if (r && r.cssText) cssTextUrls(r.cssText.slice(0, 8192), base);
         }
       }
     } catch {}
@@ -561,7 +617,7 @@
 
   const WATCH_OPTS = {
     childList: true, subtree: true, attributes: true,
-    attributeFilter: ['src', 'href', 'data-src', 'data-href', 'poster', 'action', 'formaction', 'data', 'background', 'srcset', 'style'],
+    attributeFilter: ['src', 'href', 'data-src', 'data-href', 'poster', 'action', 'formaction', 'data', 'background', 'srcset', 'imagesrcset', 'style', 'ping'],
   };
   let watchObs = null, scanFlush = 0;
   const scanQueue = new Map(); // node → deep (true — обойти поддерево, false — только сам элемент)
@@ -598,6 +654,11 @@
     }
     scheduleScanFlush();
   };
+  let sheetTimer = 0;
+  const scheduleSheetScan = () => {
+    if (paused || sheetTimer) return;
+    sheetTimer = setTimeout(() => { sheetTimer = 0; scanSheets(); }, 1500);
+  };
   const startWatch = () => {
     if (watchObs) { try { watchObs.disconnect(); } catch {} watchObs = null; }
     try { scanSubtree(document.documentElement, { n: 0, max: 2000 }, 0); } catch {}
@@ -606,7 +667,11 @@
         if (paused) return;
         for (const m of ms) {
           if (m.type === 'attributes') queueScan(m.target, false);
-          else m.addedNodes.forEach((n) => { if (n.nodeType === 1) queueScan(n, true); });
+          else m.addedNodes.forEach((n) => {
+            if (n.nodeType !== 1) return;
+            queueScan(n, true);
+            if (n.tagName === 'LINK' || n.tagName === 'STYLE') scheduleSheetScan();
+          });
         }
       });
       watchObs.observe(document.documentElement, WATCH_OPTS);
@@ -634,7 +699,7 @@
         if (watchObs && document.documentElement) watchObs.observe(document.documentElement, WATCH_OPTS);
         attachPerf(false);
         scanSheets();
-        if (queue.length && !running) runChecks();
+        if (queue.length && !running && !stopReq) runChecks();
       }
     } catch {}
     renderSoon();
@@ -642,6 +707,8 @@
 
   // ────────────────── СОХРАНЕНИЕ МЕЖДУ ПЕРЕХОДАМИ (GM-хранилище, недоступно странице) ──────────────────
   const originKey = () => '__dsnf3_set2::' + location.origin;
+  let sessionStart = Date.now();
+  let dirtySave = false;
   const sanitizeCounts = (c) => {
     const out = {};
     if (!c || typeof c !== 'object') return out;
@@ -649,32 +716,86 @@
     return out;
   };
   let saveTimer = 0;
-  const saveNow = () => {
+  const packInfoEntry = (s) => {
+    if (!s) return null;
+    const e = {};
+    if (s.status) e.status = { p: cleanStr(s.status.primary, 20), t: cleanStr(s.status.tag, CFG.limits.maxStr), b: !!s.status.blocked };
+    if (typeof s.ms === 'number' && isFinite(s.ms)) e.ms = asInt(s.ms, 1e6);
+    if (s.route) e.route = { direct: !!s.route.direct, rejected: !!s.route.rejected, via: cleanStr(s.route.via, 200), rule: cleanStr(s.route.rule, 160), inferred: !!s.route.inferred };
+    if (s.reg && s.reg.total) e.reg = { counts: sanitizeCounts(s.reg.counts), total: asInt(s.reg.total, 1e6), winner: cleanStr(s.reg.winner, 30) || null };
+    if (s.regStatic) e.regStatic = { blocked: !!s.regStatic.blocked, org: cleanStr(s.regStatic.org, 120), loc: cleanStr(s.regStatic.loc, 120), cdn: Array.isArray(s.regStatic.cdn) ? s.regStatic.cdn.slice(0, 4).map((v) => cleanStr(v, 40)).filter(Boolean) : [], subnets: asInt(s.regStatic.subnets, 1e6), rkn: cleanStr(s.regStatic.rkn, 120) };
+    return Object.keys(e).length ? e : null;
+  };
+  const saveNow = (force) => {
     if (!isTop) return;
+    if (!force && !dirtySave) return;
     try {
-      const hosts = [], st = {};
-      for (const [h, rec] of domains) {
-        hosts.push([h, rec.net ? 1 : 0, rec.dom ? 1 : 0]);
-        const s = info.get(h);
-        if (!s) continue;
-        const e = {};
-        if (s.status) e.status = { p: cleanStr(s.status.primary, 20), t: cleanStr(s.status.tag, CFG.limits.maxStr), b: !!s.status.blocked };
-        if (s.route) e.route = { direct: !!s.route.direct, via: cleanStr(s.route.via, 200), inferred: !!s.route.inferred };
-        if (s.reg && s.reg.total) e.reg = { counts: sanitizeCounts(s.reg.counts), total: asInt(s.reg.total, 1e6), winner: cleanStr(s.reg.winner, 30) || null };
-        if (s.regStatic) e.regStatic = { blocked: !!s.regStatic.blocked, org: cleanStr(s.regStatic.org, 120), loc: cleanStr(s.regStatic.loc, 120), cdn: Array.isArray(s.regStatic.cdn) ? s.regStatic.cdn.slice(0, 4).map((v) => cleanStr(v, 40)).filter(Boolean) : [], subnets: asInt(s.regStatic.subnets, 1e6), rkn: cleanStr(s.regStatic.rkn, 120) };
-        if (Object.keys(e).length) st[h] = e;
-        if (hosts.length >= CFG.limits.saveHosts) break;
+      const prev = gmGet(originKey(), null);
+      // Если другая вкладка очистила список после нашего старта — не воскрешаем старые данные
+      if (prev && typeof prev === 'object' && typeof prev.clearedAt === 'number' && prev.clearedAt > sessionStart) {
+        dirtySave = false;
+        return;
       }
-      gmSet(originKey(), { v: 2, t: Date.now(), hosts, st });
+      const mergedHosts = new Map();
+      const mergedSt = {};
+      if (prev && typeof prev === 'object' && Array.isArray(prev.hosts)) {
+        for (const item of prev.hosts) {
+          if (mergedHosts.size >= CFG.limits.saveHosts) break;
+          if (!Array.isArray(item) || typeof item[0] !== 'string') continue;
+          mergedHosts.set(item[0], [item[0], item[1] ? 1 : 0, item[2] ? 1 : 0]);
+        }
+        if (prev.st && typeof prev.st === 'object') {
+          for (const k of Object.keys(prev.st)) if (mergedHosts.has(k)) mergedSt[k] = prev.st[k];
+        }
+      }
+      for (const [h, rec] of domains) {
+        const ex = mergedHosts.get(h);
+        if (ex) {
+          ex[1] = (ex[1] || rec.net) ? 1 : 0;
+          ex[2] = (ex[2] || rec.dom) ? 1 : 0;
+        } else if (mergedHosts.size < CFG.limits.saveHosts) {
+          mergedHosts.set(h, [h, rec.net ? 1 : 0, rec.dom ? 1 : 0]);
+        }
+        const e = packInfoEntry(info.get(h));
+        if (e) mergedSt[h] = Object.assign({}, mergedSt[h] || {}, e);
+      }
+      const hosts = [...mergedHosts.values()];
+      if (!hosts.length && !Object.keys(mergedSt).length) { dirtySave = false; return; }
+      gmSet(originKey(), { v: 2, t: Date.now(), hosts, st: mergedSt });
+      dirtySave = false;
     } catch {}
   };
   function scheduleSave() {
-    if (!isTop || saveTimer) return;
-    saveTimer = setTimeout(() => { saveTimer = 0; saveNow(); }, 3000);
+    if (!isTop) return;
+    dirtySave = true;
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => { saveTimer = 0; saveNow(false); }, 3000);
   }
+  const pruneStoredOrigins = () => {
+    if (!isTop) return;
+    try {
+      const last = gmGet('__dsnf3_prune_t', 0);
+      const now = Date.now();
+      if (last && now - last < 6 * 60 * 60 * 1000) return;
+      gmSet('__dsnf3_prune_t', now);
+      const keys = gmList().filter((k) => typeof k === 'string' && k.startsWith('__dsnf3_set2::'));
+      const alive = [];
+      for (const k of keys) {
+        const d = gmGet(k, null);
+        const t = d && typeof d === 'object' ? (+d.t || +d.clearedAt || 0) : 0;
+        if (!t || now - t > 7 * 24 * 60 * 60 * 1000) gmDel(k);
+        else alive.push({ k, t });
+      }
+      if (alive.length > 60) {
+        alive.sort((a, b) => a.t - b.t);
+        for (let i = 0; i < alive.length - 60; i++) gmDel(alive[i].k);
+      }
+    } catch {}
+  };
   const restore = () => {
     if (!isTop) return;
     try { sessionStorage.removeItem(SKEY); } catch {} // старый page-readable формат больше не используем
+    pruneStoredOrigins();
     try {
       const d = gmGet(originKey(), null);
       if (!d || typeof d !== 'object' || !Array.isArray(d.hosts)) return;
@@ -682,20 +803,20 @@
       let n = 0;
       for (const item of d.hosts) {
         if (++n > CFG.limits.maxHosts) break;
-        if (typeof item === 'string') { addHost(item, 'dom', { net: false, dom: true }); continue; }
+        if (typeof item === 'string') { addHost(item, 'dom', { net: false, dom: true }, true); continue; }
         if (!Array.isArray(item) || typeof item[0] !== 'string') continue;
         const net = !!item[1], dom = !!item[2];
-        addHost(item[0], net ? 'net' : 'dom', { net, dom: dom || !net });
+        addHost(item[0], net ? 'net' : 'dom', { net, dom: dom || !net }, true);
       }
       const st = d.st && typeof d.st === 'object' ? d.st : {};
       for (const h of domains.keys()) {
         const x = st[h];
         if (!x || typeof x !== 'object') continue;
-        const rec = { status: null, busy: false, route: null, reg: null, regStatic: null };
+        const rec = { status: null, busy: false, route: null, reg: null, regStatic: null, ms: typeof x.ms === 'number' ? asInt(x.ms, 1e6) : null };
         if (x.status && typeof x.status === 'object') rec.status = { primary: cleanStr(x.status.p, 20), tag: cleanStr(x.status.t, CFG.limits.maxStr), blocked: !!x.status.b };
-        if (x.route && typeof x.route === 'object') rec.route = { direct: !!x.route.direct, via: cleanStr(x.route.via, 200), rule: '', inferred: !!x.route.inferred };
+        if (x.route && typeof x.route === 'object') rec.route = { direct: !!x.route.direct, rejected: !!x.route.rejected, via: cleanStr(x.route.via, 200), rule: cleanStr(x.route.rule, 160), inferred: !!x.route.inferred };
         if (x.reg && typeof x.reg === 'object' && asInt(x.reg.total, 1e6) > 0) rec.reg = { counts: sanitizeCounts(x.reg.counts), total: asInt(x.reg.total, 1e6), winner: cleanStr(x.reg.winner, 30) || null, cached: true };
-        if (x.regStatic && typeof x.regStatic === 'object') rec.regStatic = { blocked: !!x.regStatic.blocked, org: cleanStr(x.regStatic.org, 120), loc: cleanStr(x.regStatic.loc, 120), cdn: Array.isArray(x.regStatic.cdn) ? x.regStatic.cdn.slice(0, 4).map((v) => cleanStr(v, 40)).filter(Boolean) : [], rkn: '', subnets: asInt(x.regStatic.subnets, 1e6) };
+        if (x.regStatic && typeof x.regStatic === 'object') rec.regStatic = { blocked: !!x.regStatic.blocked, org: cleanStr(x.regStatic.org, 120), loc: cleanStr(x.regStatic.loc, 120), cdn: Array.isArray(x.regStatic.cdn) ? x.regStatic.cdn.slice(0, 4).map((v) => cleanStr(v, 40)).filter(Boolean) : [], rkn: cleanStr(x.regStatic.rkn, 120), subnets: asInt(x.regStatic.subnets, 1e6) };
         info.set(h, rec);
       }
       if (st && Object.keys(st).length > domains.size) info.forEach((v, k) => { if (!domains.has(k)) info.delete(k); });
@@ -703,43 +824,54 @@
   };
   window.addEventListener('pagehide', () => {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
-    if (isTop) saveNow();
+    if (isTop) saveNow(false);
     flushSend();
   });
 
   // ────────────────── РЕЕСТР ЗАБЛОКИРОВАННЫХ (antifilter) ──────────────────
-  const REG = { dom: null, nets: null, wide: null, t: 0, domCount: 0, netCount: 0, loading: false, err: '', promise: null };
+  const REG = { dom: null, ips: null, nets: null, wide: null, t: 0, domCount: 0, netCount: 0, loading: false, err: '', promise: null };
 
   const ip2int = (s) => {
     const p = String(s).split('.');
     if (p.length !== 4 || !p.every((x) => /^\d+$/.test(x) && +x <= 255)) return null;
     return (((+p[0] << 24) | (+p[1] << 16) | (+p[2] << 8) | +p[3]) >>> 0);
   };
-  // локальные/приватные/служебные адреса — по ним не ходим живыми пробами и не принимаем Clash API
+  const isPrivateV4Int = (n) => {
+    const inNet = (base, mask) => ((n & mask) >>> 0) === (base >>> 0);
+    return inNet(0x00000000, 0xff000000) || inNet(0x0a000000, 0xff000000) || inNet(0x64400000, 0xffc00000) ||
+      inNet(0x7f000000, 0xff000000) || inNet(0xa9fe0000, 0xffff0000) || inNet(0xac100000, 0xfff00000) ||
+      inNet(0xc0a80000, 0xffff0000) || inNet(0xc0000000, 0xffffff00) || inNet(0xc6120000, 0xfffe0000) ||
+      inNet(0xe0000000, 0xf0000000) || inNet(0xf0000000, 0xf0000000);
+  };
+  // локальные/приватные/служебные адреса (вкл. IPv4-mapped и сжатые/полные формы IPv6)
   const isPrivateHost = (raw) => {
     const h = String(raw || '').toLowerCase().trim().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
     if (!h) return true;
     if (h === 'localhost' || h === '::1' || h === '::' || h === '0.0.0.0') return true;
     if (h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal') || h.endsWith('.lan') || h.endsWith('.home.arpa')) return true;
     const n = ip2int(h);
-    if (n !== null) {
-      const inNet = (base, mask) => ((n & mask) >>> 0) === (base >>> 0);
-      return inNet(0x00000000, 0xff000000) || inNet(0x0a000000, 0xff000000) || inNet(0x64400000, 0xffc00000) ||
-        inNet(0x7f000000, 0xff000000) || inNet(0xa9fe0000, 0xffff0000) || inNet(0xac100000, 0xfff00000) ||
-        inNet(0xc0a80000, 0xffff0000) || inNet(0xc0000000, 0xffffff00) || inNet(0xc6120000, 0xfffe0000) ||
-        inNet(0xe0000000, 0xf0000000) || inNet(0xf0000000, 0xf0000000);
+    if (n !== null) return isPrivateV4Int(n);
+    if (h.includes(':')) {
+      const noZone = h.split('%')[0];
+      if (/^(?:0{1,4}:){7}0{0,3}[01]$/.test(noZone) || /^::0{0,3}[01]$/.test(noZone)) return true; // :: / ::1 в развёрнутой форме
+      // IPv4-mapped IPv6: ::ffff:127.0.0.1 или ::ffff:7f00:1 (и полная форма 0:0:0:0:0:ffff:...)
+      const mDec = /^(?:::|(?:0{1,4}:){5})ffff:(\d{1,3}(?:\.\d{1,3}){3})$/.exec(noZone);
+      if (mDec) { const v4 = ip2int(mDec[1]); return v4 === null ? true : isPrivateV4Int(v4); }
+      const mHex = /^(?:::|(?:0{1,4}:){5})ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(noZone);
+      if (mHex) { const v4 = (((parseInt(mHex[1], 16) << 16) | parseInt(mHex[2], 16)) >>> 0); return isPrivateV4Int(v4); }
+      return /^(?:fc|fd|fe[89ab]|ff)/.test(noZone);
     }
-    if (h.includes(':')) return /^(?:fc|fd|fe[89ab]|ff)/.test(h);
     return false;
   };
   const applyReg = (dText, nText) => {
     const set = new Set();
     (dText || '').split('\n').forEach((l) => {
-      l = l.trim().toLowerCase();
+      l = l.trim().toLowerCase().replace(/\.+$/, '');
       if (!l || l.startsWith('#')) return;
       if (l.startsWith('*.')) l = l.slice(2);
-      if (l && /^[a-z0-9._-]+$/.test(l)) set.add(l);
+      if (l && l.includes('.') && /^[a-z0-9._-]+$/.test(l)) set.add(l);
     });
+    const ips = new Set(); // /32 одиночные IP храним в Set (O(1) поиск, меньше RAM)
     const nets = new Map(); const wide = []; let netCount = 0;
     (nText || '').split('\n').forEach((l) => {
       l = l.trim();
@@ -749,6 +881,7 @@
       const bits = cut === -1 ? 32 : +l.slice(cut + 1);
       if (!(bits >= 0 && bits <= 32)) return;
       const n = ip2int(ip); if (n === null) return;
+      if (bits === 32) { ips.add(n); netCount++; return; }
       const mask = bits === 0 ? 0 : (0xFFFFFFFF << (32 - bits)) >>> 0;
       const net = (n & mask) >>> 0;
       const entry = { net, mask };
@@ -756,14 +889,15 @@
       else { const o = net >>> 24; if (!nets.has(o)) nets.set(o, []); nets.get(o).push(entry); }
       netCount++;
     });
-    REG.dom = set; REG.nets = nets; REG.wide = wide; REG.domCount = set.size; REG.netCount = netCount;
+    REG.dom = set; REG.ips = ips; REG.nets = nets; REG.wide = wide; REG.domCount = set.size; REG.netCount = netCount;
   };
   const ipInReg = (ip) => {
-    if (!REG.nets) return false;
+    if (!REG.nets && !REG.ips) return false;
     const n = ip2int(ip); if (n === null) return false;
+    if (REG.ips && REG.ips.has(n)) return true;
     const test = (e) => ((n & e.mask) >>> 0) === e.net;
-    const arr = REG.nets.get(n >>> 24);
-    return (arr ? arr.some(test) : false) || REG.wide.some(test);
+    const arr = REG.nets ? REG.nets.get(n >>> 24) : null;
+    return (arr ? arr.some(test) : false) || (REG.wide ? REG.wide.some(test) : false);
   };
   const domInReg = (host) => {
     if (!REG.dom) return false;
@@ -774,11 +908,12 @@
   };
   const loadLists = (force) => {
     if (!hasGM) { REG.err = 'нет GM_xmlhttpRequest'; return Promise.resolve(false); }
-    if (!force && REG.dom) return Promise.resolve(true);
+    if (!force && REG.dom && REG.domCount > 0) return Promise.resolve(true);
     if (!force) {
       const c = gmGet('__dsnf3_reg', null);
-      if (c && c.t && Date.now() - c.t < CFG.listTtlMs && typeof c.d === 'string') {
-        applyReg(c.d, c.n || ''); REG.t = c.t; return Promise.resolve(true);
+      if (c && c.t && Date.now() - c.t < CFG.listTtlMs && typeof c.d === 'string' && c.d.trim().length > 0) {
+        applyReg(c.d, c.n || '');
+        if (REG.domCount > 0) { REG.t = c.t; return Promise.resolve(true); }
       }
     }
     if (REG.loading) return REG.promise;
@@ -790,9 +925,11 @@
           gmText(CFG.lists.subnet, 120000, null, 64 * 1024 * 1024).catch(() => ''),
           gmText(CFG.lists.ip, 120000, null, 64 * 1024 * 1024).catch(() => ''),
         ]);
-        applyReg(d, (s ? s + '\n' : '') + (ip || ''));
+        const netCombined = (s ? s + '\n' : '') + (ip || '');
+        applyReg(d, netCombined);
+        if (REG.domCount === 0) throw new Error('пустой список доменов');
         REG.t = Date.now();
-        gmSet('__dsnf3_reg', { t: REG.t, d, n: (s ? s + '\n' : '') + (ip || '') }); // если не влезет в кэш — просто без кэша
+        gmSet('__dsnf3_reg', { t: REG.t, d, n: netCombined }); // если не влезет в кэш — просто без кэша
         renderSoon();
         return true;
       } catch (e) {
@@ -805,7 +942,7 @@
   };
 
   // ────────────────── МАРШРУТ: Clash API (Podkop/Forkop/NetShift на роутере, sing-box/clash на ПК) ──────────────────
-  const ROUTE = { base: null, secret: '', ok: false, ver: '', hostIdx: new Map(), ipIdx: new Map(), lastPoll: 0, timer: 0, echo: null, busy: false };
+  const ROUTE = { base: null, secret: '', ok: false, ver: '', hostIdx: new Map(), ipIdx: new Map(), lastPoll: 0, timer: 0, echo: null, busy: false, fails: 0, pollPromise: null };
 
   const routeHeaders = () => (ROUTE.secret ? { Authorization: 'Bearer ' + ROUTE.secret } : {});
   const privateRouteUrl = (raw) => {
@@ -820,26 +957,30 @@
   const readJson = (text) => { try { const j = JSON.parse(text); return j && typeof j === 'object' ? j : null; } catch { return null; } };
   const tryRouteUrl = async (url) => {
     const u0 = privateRouteUrl(url);
-    if (!u0) return false;
-    const clean = u0.href.replace(/\/+$/, '');
+    if (!u0) return { ok: false, authErr: false };
+    const clean = (u0.origin + u0.pathname).replace(/\/+$/, '');
     const candidates = [clean];
     if (u0.origin !== clean) candidates.push(u0.origin); // пользователь часто вставляет адрес дашборда с /ui — пробуем и корень
+    let authErr = false;
     for (const c of candidates) {
       try {
         const a = await gmReq({ url: c + '/version', method: 'GET', timeout: 2500, headers: routeHeaders(), maxBytes: 64 * 1024 });
+        if (a.status === 401 || a.status === 403) { authErr = true; continue; }
         if (!a.ok || !a.r || a.r.status !== 200) continue;
         const j = readJson(a.r.responseText);
         if (!j || typeof j.version !== 'string') continue;
         const chk = await gmReq({ url: c + '/connections', method: 'GET', timeout: 2500, headers: routeHeaders(), maxBytes: 1024 * 1024 });
+        if (chk.status === 401 || chk.status === 403) { authErr = true; continue; }
         if (!chk.ok || !chk.r || chk.r.status !== 200) continue;
         const cj = readJson(chk.r.responseText);
         if (!cj || !Array.isArray(cj.connections)) continue;
-        ROUTE.base = c; ROUTE.ok = true; ROUTE.ver = cleanStr(j.version, 60);
+        ROUTE.base = c; ROUTE.ok = true; ROUTE.fails = 0; ROUTE.ver = cleanStr(j.version, 60);
         buildRouteIndex(cj.connections);
-        return true;
+        applyRoutesToDomains();
+        return { ok: true, authErr: false };
       } catch {}
     }
-    return false;
+    return { ok: false, authErr };
   };
   const connectRoute = async (url, secret, save) => {
     if (!hasGM) return { ok: false, msg: 'GM недоступен' };
@@ -847,11 +988,13 @@
     stopRoutePolling();
     ROUTE.secret = cleanStr(secret, 256);
     ROUTE.ok = false;
-    if (await tryRouteUrl(url)) {
+    const res = await tryRouteUrl(url);
+    if (res.ok) {
       if (save) gmSet('__dsnf3_route', { url: ROUTE.base, secret: ROUTE.secret });
       startRoutePolling();
       return { ok: true, msg: 'Подключено: ' + ROUTE.base + (ROUTE.ver ? ' (ядро ' + ROUTE.ver + ')' : '') };
     }
+    if (res.authErr) return { ok: false, msg: 'Неверный или отсутствует секрет Clash API (HTTP 401).' };
     return { ok: false, msg: 'Не отвечает. Включите Clash API/дашборд на роутере (обычно порт 9090) и проверьте адрес.' };
   };
   const detectRoute = async () => {
@@ -862,9 +1005,10 @@
       const savedUrl = saved && typeof saved.url === 'string' ? saved.url : '';
       const savedSecret = saved && typeof saved.secret === 'string' ? saved.secret : '';
       if (savedUrl && (await connectRoute(savedUrl, savedSecret, false)).ok) return;
+      // Сохранённый секрет НЕ отправляем на чужие адреса автоперебора (защита от утечки в чужой Wi-Fi)
       for (const u of CFG.route.candidates) {
         if (paused) return;
-        if ((await connectRoute(u, savedSecret, false)).ok) return;
+        if ((await connectRoute(u, '', false)).ok) return;
       }
     } finally { ROUTE.busy = false; renderSoon(); }
   };
@@ -878,7 +1022,11 @@
         const chains = Array.isArray(c.chains) ? c.chains.slice(0, 8).map((x) => cleanStr(x, 80)).filter(Boolean) : [];
         const ip = ip2int(m.destinationIP) !== null ? m.destinationIP : '';
         if (!host && !ip) continue;
-        const ent = { via: chains.join('→').slice(0, 300) || '?', direct: chains.some((x) => /direct|bypass/i.test(x)), rule: cleanStr([c.rule, c.rulePayload].filter(Boolean).join(':'), 160), ip, t: now };
+        // В Clash/Mihomo/sing-box chains[0] — конечный outbound; группы вроде "RKN-Bypass" стоят выше по цепочке
+        const leaf = chains[0] || '';
+        const rejected = /^(?:reject|reject-drop|block|drop|blackhole)$/i.test(leaf);
+        const direct = !rejected && (/^(?:direct|direct[-_]|bypass[-_]direct|freedom)$/i.test(leaf) || (chains.length === 1 && /^direct\b/i.test(leaf)));
+        const ent = { via: chains.join('→').slice(0, 300) || '?', direct, rejected, rule: cleanStr([c.rule, c.rulePayload].filter(Boolean).join(':'), 160), ip, t: now };
         if (host && host.includes('.') && !isPrivateHost(host)) ROUTE.hostIdx.set(host, ent);
         if (ip) ROUTE.ipIdx.set(ip, ent);
       } catch {}
@@ -892,29 +1040,60 @@
   const matchRoute = (host, ips) => {
     if (!ROUTE.ok) return null;
     let ent = ROUTE.hostIdx.get(host);
-    if (!ent) { let i = host.indexOf('.'); while (i !== -1 && !ent) { ent = ROUTE.hostIdx.get(host.slice(i + 1)); i = host.indexOf('.', i + 1); } }
-    if (!ent && ips) for (const ip of ips) { const e = ROUTE.ipIdx.get(ip); if (e) { ent = e; break; } }
-    return ent ? { direct: ent.direct, via: ent.via, rule: ent.rule } : null;
+    let approx = false;
+    if (!ent) {
+      const root = getRoot(host);
+      let i = host.indexOf('.');
+      while (i !== -1 && !ent) {
+        const cand = host.slice(i + 1);
+        if (cand.length < root.length) break; // не поднимаемся выше корневого домена (pages.dev / co.uk)
+        ent = ROUTE.hostIdx.get(cand);
+        if (ent) approx = true;
+        i = host.indexOf('.', i + 1);
+      }
+    }
+    if (!ent && ips) {
+      for (const ip of ips) { const e = ROUTE.ipIdx.get(ip); if (e) { ent = e; approx = true; break; } }
+    }
+    return ent ? { direct: ent.direct, rejected: !!ent.rejected, via: ent.via, rule: ent.rule, inferred: approx } : null;
   };
-  const pollRoute = async () => {
-    if (!ROUTE.ok || !hasGM || !ROUTE.base) return;
-    try {
-      const a = await gmReq({ url: ROUTE.base + '/connections', method: 'GET', timeout: 4000, headers: routeHeaders(), maxBytes: 4 * 1024 * 1024 });
-      if (!a.ok || !a.r || a.r.status !== 200) return;
-      const j = readJson(a.r.responseText);
-      if (!j || !Array.isArray(j.connections)) return;
-      buildRouteIndex(j.connections);
-      ROUTE.lastPoll = Date.now();
-      let touched = false;
-      for (const h of domains.keys()) {
-        const s = info.get(h);
-        if (s && (!s.route || s.route.inferred || Date.now() - (s.routeT || 0) > 60000)) {
-          const r = matchRoute(h, s.ips);
-          if (r) { s.route = r; s.routeT = Date.now(); touched = true; }
+  const applyRoutesToDomains = () => {
+    let touched = false;
+    for (const h of domains.keys()) {
+      const existing = info.get(h);
+      if (!existing || !existing.route || existing.route.inferred || Date.now() - (existing.routeT || 0) > 60000) {
+        const r = matchRoute(h, existing && existing.ips);
+        if (r) {
+          const s = existing || {};
+          if (!existing) info.set(h, s);
+          s.route = r; s.routeT = Date.now(); touched = true;
         }
       }
-      if (touched) renderSoon();
-    } catch {}
+    }
+    if (touched) { scheduleSave(); renderSoon(); }
+    return touched;
+  };
+  const pollRoute = () => {
+    if (!ROUTE.ok || !hasGM || !ROUTE.base) return Promise.resolve();
+    if (ROUTE.pollPromise) return ROUTE.pollPromise;
+    ROUTE.pollPromise = (async () => {
+      try {
+        const a = await gmReq({ url: ROUTE.base + '/connections', method: 'GET', timeout: 4000, headers: routeHeaders(), maxBytes: 4 * 1024 * 1024 });
+        if (!a.ok || !a.r || a.r.status !== 200) {
+          if (++ROUTE.fails >= 3) { ROUTE.ok = false; stopRoutePolling(); renderSoon(); }
+          return;
+        }
+        const j = readJson(a.r.responseText);
+        if (!j || !Array.isArray(j.connections)) return;
+        ROUTE.fails = 0;
+        buildRouteIndex(j.connections);
+        ROUTE.lastPoll = Date.now();
+        applyRoutesToDomains();
+      } catch {
+        if (++ROUTE.fails >= 3) { ROUTE.ok = false; stopRoutePolling(); renderSoon(); }
+      } finally { ROUTE.pollPromise = null; }
+    })();
+    return ROUTE.pollPromise;
   };
   const startRoutePolling = () => {
     if (!ROUTE.ok || ROUTE.timer) return;
@@ -945,18 +1124,24 @@
     echoBusy = true;
     try {
       const out = { cf: null, ru: null };
-      try {
-        const t = await gmText(CFG.echo.foreign, 8000, null, 16 * 1024);
-        const ip = /^ip=(.*)$/m.exec(t), loc = /^loc=(.*)$/m.exec(t);
-        out.cf = { ip: (ip && ip[1].trim()) || '', loc: (loc && loc[1].trim()) || '' };
-      } catch {}
-      try {
-        const j = readJson(await gmText(CFG.echo.ru, 8000, null, 64 * 1024));
-        if (j) {
-          const loc = (j.country && (j.country.iso || j.country.code)) || (typeof j.country === 'string' ? j.country : '') || '';
-          out.ru = { ip: j.ip || '', loc };
-        }
-      } catch {}
+      await Promise.all([
+        (async () => {
+          try {
+            const t = await gmText(CFG.echo.foreign, 8000, null, 16 * 1024);
+            const ip = /^ip=(.*)$/m.exec(t), loc = /^loc=(.*)$/m.exec(t);
+            out.cf = { ip: (ip && ip[1].trim()) || '', loc: (loc && loc[1].trim()) || '' };
+          } catch {}
+        })(),
+        (async () => {
+          try {
+            const j = readJson(await gmText(CFG.echo.ru, 8000, null, 64 * 1024));
+            if (j) {
+              const loc = (j.country && (j.country.iso || j.country.code)) || (typeof j.country === 'string' ? j.country : '') || '';
+              out.ru = { ip: j.ip || '', loc };
+            }
+          } catch {}
+        })(),
+      ]);
       const norm = normEcho(out);
       if (norm) { ROUTE.echo = norm; gmSet(ECHO_KEY, { t: Date.now(), e: norm }); }
       renderSoon();
@@ -966,26 +1151,49 @@
     const e = ROUTE.echo;
     if (!e || (!e.cf && !e.ru)) return '';
     const f = e.cf ? 'мир видит ' + (e.cf.ip || '?') + (e.cf.loc ? ' (' + e.cf.loc + ')' : '') : '';
-    const r = e.ru ? ' · RU видит ' + (e.ru.ip || '?') + (e.ru.loc ? ' (' + e.ru.loc + ')' : '') : '';
-    if (e.cf && e.ru && e.cf.ip && e.ru.ip && e.cf.ip !== e.ru.ip) return 'Выход: ' + f + r + ' → сплит-маршрутизация';
-    if (e.cf && e.cf.loc && e.cf.loc !== 'RU') return 'Выход: ' + f + r + ' → через VPN/прокси';
-    return 'Выход: ' + f + r;
+    const r = e.ru ? 'RU видит ' + (e.ru.ip || '?') + (e.ru.loc ? ' (' + e.ru.loc + ')' : '') : '';
+    const base = 'Выход: ' + [f, r].filter(Boolean).join(' · ');
+    if (e.cf && e.ru && e.cf.ip && e.ru.ip && e.cf.ip !== e.ru.ip) return base + ' → сплит-маршрутизация';
+    if (e.cf && e.cf.loc && e.cf.loc !== 'RU') return base + ' → через VPN/прокси';
+    return base;
   };
 
-  // ────────────────── ГЕО IP (для латентностной эвристики маршрута) ──────────────────
+  // ────────────────── ГЕО IP (батч-запрос, только когда Clash API не подключён) ──────────────────
   const GEO = new Map(); // ip → { cc, t } (LRU + TTL)
   const geoGet = (ip) => { const e = GEO.get(ip); if (!e) return ''; if (Date.now() - e.t > 24 * 60 * 60 * 1000) { GEO.delete(ip); return ''; } return e.cc; };
   const geoSet = (ip, cc) => { if (GEO.has(ip)) GEO.delete(ip); GEO.set(ip, { cc, t: Date.now() }); while (GEO.size > CFG.limits.geo) { const k = GEO.keys().next().value; GEO.delete(k); } };
-  const geoLookup = async (ips) => {
-    const need = [...new Set(ips || [])].filter((ip) => ip && !geoGet(ip)).slice(0, 100);
-    if (!need.length) return;
-    try {
-      const a = await gmReq({ url: CFG.geoBatchUrl + '?fields=status,countryCode,query', method: 'POST', timeout: 10000, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify(need), anonymous: true, maxBytes: 512 * 1024 });
-      if (!a.ok) return;
-      const arr = JSON.parse(a.r.responseText);
-      if (!Array.isArray(arr)) return;
-      arr.slice(0, 200).forEach((e) => { if (e && ip2int(e.query) !== null) geoSet(e.query, cleanStr(e.countryCode, 2).toUpperCase() || '?'); });
-    } catch {}
+  const geoPending = new Set();
+  let geoWaiters = [], geoTimer = 0;
+  const flushGeo = async () => {
+    geoTimer = 0;
+    const batch = [...geoPending].slice(0, 100);
+    batch.forEach((ip) => geoPending.delete(ip));
+    const waiters = geoWaiters; geoWaiters = [];
+    if (batch.length) {
+      try {
+        const a = await gmReq({ url: CFG.geoBatchUrl + '?fields=status,countryCode,query', method: 'POST', timeout: 10000, headers: { 'Content-Type': 'application/json' }, data: JSON.stringify(batch), anonymous: true, maxBytes: 512 * 1024 });
+        if (a.ok) {
+          const arr = JSON.parse(a.r.responseText);
+          if (Array.isArray(arr)) arr.slice(0, 200).forEach((e) => { if (e && ip2int(e.query) !== null) geoSet(e.query, cleanStr(e.countryCode, 2).toUpperCase() || '?'); });
+        }
+      } catch {}
+    }
+    waiters.forEach((w) => { try { w(); } catch {} });
+    if (geoPending.size && !geoTimer) geoTimer = setTimeout(flushGeo, 150);
+  };
+  const geoLookup = (ips) => {
+    const need = [...new Set(ips || [])].filter((ip) => ip && !geoGet(ip));
+    if (!need.length) return Promise.resolve();
+    need.forEach((ip) => geoPending.add(ip));
+    return new Promise((resolve) => {
+      geoWaiters.push(resolve);
+      if (geoPending.size >= 80) {
+        if (geoTimer) { clearTimeout(geoTimer); geoTimer = 0; }
+        flushGeo();
+      } else if (!geoTimer) {
+        geoTimer = setTimeout(flushGeo, 120);
+      }
+    });
   };
 
   // ────────────────── РЕГИОНАЛЬНАЯ ПРОВЕРКА (cheburcheck.ru) ──────────────────
@@ -1157,10 +1365,12 @@
             if (txt) chbCollect(txt, pos, onEvent, false);
           },
           onload: (r) => {
+            const status = r && typeof r.status === 'number' ? r.status : 0;
             const txt = r && typeof r.responseText === 'string' ? r.responseText : '';
+            if (status < 200 || status >= 300) return done({ ok: false, aborted: false, status });
             if (txt.length) gotBytes = true;
             chbCollect(txt, pos, onEvent, true);
-            done({ ok: true, r });
+            done({ ok: true, r, status });
           },
           onerror: () => done({ ok: false, aborted: false }),
           ontimeout: () => done({ ok: false, aborted: false, timeout: true }),
@@ -1173,7 +1383,11 @@
       };
     });
     CHB.abort = null;
-    if (!b.ok && !probes.length && !CHB.cancelled) throw new Error(gotBytes ? 'cheburcheck: скан не удался' : 'cheburcheck: поток скана молчит (сервис перегружен?)');
+    if (!b.ok && !probes.length && !CHB.cancelled) {
+      const e = new Error(b.status ? ('cheburcheck: HTTP ' + b.status) : (gotBytes ? 'cheburcheck: скан не удался' : 'cheburcheck: поток скана молчит (сервис перегружен?)'));
+      if (b.status === 404 || b.status === 429) e.noRetry = true;
+      throw e;
+    }
     const agg = chbAgg(probes);
     if (agg.total) chbCacheSet(host, 'pr', { c: agg.counts, n: agg.total, w: agg.winner });
     return { stat, agg, parts: probes.length };
@@ -1184,13 +1398,13 @@
     const host = chbQueue.shift();
     if (!host || !hasGM) return;
     CHB.busy = true; CHB.active = host; CHB.parts = 0; CHB.online = 0; CHB.startedAt = Date.now(); CHB.cancelled = false;
-    const tick = setInterval(() => { if (CHB.busy) renderSoon(); else clearInterval(tick); }, 1000); // живой таймер в статус-баре
+    const tick = setInterval(() => { if (CHB.busy) renderSoon(); }, 1000); // живой таймер в статус-баре (чистится в finally)
     const st = info.get(host) || {}; info.set(host, st);
     st.chbBusy = true; delete st.regErr; renderSoon();
     try {
       const pc = chbCacheGet(host, 'pr');
       const sc = chbCacheGet(host, 'st');
-      if (sc && Date.now() - sc.t < CFG.chb.staticTtlMs) { const s = chbStatNorm(sc.d); if (s) st.regStatic = s; }
+      if (sc && Date.now() - sc.t < CFG.chb.staticTtlMs) { const s = chbStatNorm(sc); if (s) st.regStatic = s; }
       if (pc && Date.now() - pc.t < CFG.chb.probeTtlMs && asInt(pc.n, 1e6) > 0) {
         st.reg = { counts: sanitizeCounts(pc.c), total: asInt(pc.n, 1e6), winner: cleanStr(pc.w, 30) || null, cached: true }; // свежий кэш — не дёргаем сканеры
       } else {
@@ -1206,6 +1420,7 @@
           } catch (err) {
             if (CHB.cancelled) break;
             failMsg = cleanStr(String((err && err.message) || err || 'ошибка скана'), 160);
+            if (err && err.noRetry) break;
           }
           if (attempt < 2 && !CHB.cancelled) { st.regErr = failMsg + ' — пробую ещё раз…'; renderSoon(); }
         }
@@ -1223,6 +1438,7 @@
           }
         }
       }
+      if (st.reg || st.regStatic) scheduleSave();
     } catch (e) {
       if (!CHB.cancelled) { // при отмене не пугаем пользователя ошибкой
         const old = chbCacheGet(host, 'pr');
@@ -1231,6 +1447,7 @@
         setTimeout(() => { delete st.regErr; renderSoon(); }, 10000);
       }
     } finally {
+      clearInterval(tick);
       st.chbBusy = false; CHB.busy = false; CHB.active = ''; renderSoon();
       if (chbQueue.length && !CHB.cancelled) chbPump();
     }
@@ -1247,6 +1464,7 @@
     if (typeof host !== 'string' || !host.includes('.')) return 'bad';
     if (CHB.active === host || chbQueue.includes(host)) return 'dup';
     if (chbQueue.length >= CFG.limits.chbQueue) return 'full';
+    CHB.cancelled = false;
     chbQueue.push(host); return 'ok';
   };
 
@@ -1255,9 +1473,12 @@
     if (st.regErr) return 'Регион-чек: ' + cleanStr(st.regErr, 160);
     if (!st.reg || !st.reg.total) return '';
     const a = st.reg; const counts = a.counts && typeof a.counts === 'object' ? a.counts : {};
+    const total = asInt(a.total, 1e6);
     const w = a.winner && Object.prototype.hasOwnProperty.call(CHB_V, a.winner) ? CHB_V[a.winner] : null;
+    const blockVotes = asInt(counts.tspu_block, 1e6) + asInt(counts.sni_block, 1e6) + asInt(counts.dns_spoofing, 1e6) + asInt(counts.cdn_block, 1e6);
+    const partialBlock = a.winner === 'ok' && blockVotes >= 3 && total > 0 && (blockVotes / total) >= 0.2;
     const top = CHB_PRIO.filter((v) => asInt(counts[v], 1e6)).slice(0, 4).map((v) => CHB_V[v].t + ' ' + asInt(counts[v], 1e6)).join(', ');
-    let s = 'Регионы РФ: ' + (w ? w.t : 'неясно') + ' (' + top + ') · ' + asInt(a.total, 1e6) + ' сканеров' + (a.cached ? ' · кэш' : '');
+    let s = 'Регионы РФ: ' + (partialBlock ? 'частично блокируется' : (w ? w.t : 'неясно')) + ' (' + top + ') · ' + total + ' сканеров' + (a.cached ? ' · кэш' : '');
     const rs = st.regStatic;
     if (rs && typeof rs === 'object') {
       if (rs.blocked) s += ' · в списках cheburcheck';
@@ -1283,10 +1504,14 @@
     return POST_BODY;
   };
   const probePost16 = (url) => new Promise((res) => {
-    let t0 = performance.now(), done = false;
-    const finish = (o) => { if (done) return; done = true; res(Object.assign({ ms: performance.now() - t0 }, o)); };
+    let t0 = performance.now(), done = false, ctrl = null, guard = 0;
+    const finish = (o) => { if (done) return; done = true; clearTimeout(guard); res(Object.assign({ ms: performance.now() - t0 }, o)); };
+    guard = setTimeout(() => {
+      finish({ kind: 'timeout' });
+      try { if (ctrl && typeof ctrl.abort === 'function') ctrl.abort(); } catch {}
+    }, CFG.post16TimeoutMs + 1500);
     try {
-      GM_xmlhttpRequest({
+      ctrl = GM_xmlhttpRequest({
         url: url + (url.includes('?') ? '&' : '?') + '_dpich=' + Math.floor(Math.random() * 1e9),
         method: 'POST', timeout: CFG.post16TimeoutMs, anonymous: true,
         headers: { 'Content-Type': 'text/plain' },
@@ -1305,56 +1530,70 @@
     if (!hasGM || TSPU.busy) return;
     TSPU.busy = true;
     statusMsg = 'Проверка доступности зарубежных хостингов: отправляем 64 КБ данных на 5 популярных хостингов (Cloudflare, AWS, Fastly…), смотрим, где обрыв…'; renderSoon();
-    const res = await Promise.all(CFG.tspu.hosts.map(async ({ p, h }) => {
-      const alive = await probeUrl('https://' + h + '/', 'HEAD');
-      if (alive.kind !== 'ok' && alive.kind !== 'abort') return { p, st: 'dead' };
-      const post = await probePost16('https://' + h + '/');
-      return { p, st: (post.kind === 'timeout' || post.kind === 'abort') ? 'cut' : 'ok' };
-    }));
-    const cut = res.filter((r) => r.st === 'cut').map((r) => r.p);
-    const dead = res.filter((r) => r.st === 'dead').map((r) => r.p);
-    const aliveN = res.filter((r) => r.st !== 'dead').length;
-    TSPU.busy = false;
-    // детализация по каждой подсети — показывается в тултипе статус-бара и кнопки
-    TSPU.last = 'детализация: ' + res.map((r) => r.p + ' — ' + (r.st === 'cut' ? 'ОБРЕЗАН (заморозка)' : r.st === 'dead' ? 'недоступен' : 'прошёл')).join('; ');
-    let msg;
-    const okList = res.filter((r) => r.st === 'ok').map((r) => r.p);
-    if (aliveN === 0) {
-      msg = 'Проверка доступности хостингов: ни один из 5 зарубежных хостингов не ответил — проверьте свою сеть и VPN. ' + TSPU.last;
-    } else if (cut.length >= 2) {
-      msg = 'Доступность зарубежных хостингов: НЕДОСТУПНЫ ПОЛНОСТЬЮ (обрыв после ~16-20 КБ): ' + cut.join(', ') + '. Сайты, хостящиеся на них, будут открываться не полностью: текст есть, а картинки, файлы и видео не догружаются. Решение: добавить такие сайты в VPN/прокси-лист роутера. Доступны: ' + (okList.join(', ') || 'никакие') + '. ' + TSPU.last;
-    } else if (cut.length === 1) {
-      msg = 'Доступность зарубежных хостингов: ' + cut[0] + ' отвечает на запросы, но передача данных обрывается после ~16-20 КБ — «заморозка» действует на эту подсеть. Сайты, хостящиеся на ' + cut[0] + ', будут открываться не полностью. Доступны: ' + (okList.join(', ') || 'никакие') + '. Повторите тест — результат должен повториться (если нет — хост просто был медленным в тот момент). ' + TSPU.last;
-    } else {
-      msg = 'Доступность зарубежных хостингов: все ' + aliveN + ' проверенных хостингов доступны, обрывов передачи нет — «заморозка» у вашего провайдера не применяется. ' + TSPU.last;
+    try {
+      const res = await Promise.all(CFG.tspu.hosts.map(async ({ p, h }) => {
+        const alive = await probeUrl('https://' + h + '/', 'HEAD');
+        if (alive.kind !== 'ok') return { p, st: 'dead', code: 0 };
+        const post = await probePost16('https://' + h + '/');
+        return { p, st: (post.kind === 'timeout' || post.kind === 'abort') ? 'cut' : 'ok', code: post.status || 0 };
+      }));
+      const cut = res.filter((r) => r.st === 'cut').map((r) => r.p);
+      const aliveN = res.filter((r) => r.st !== 'dead').length;
+      // детализация по каждой подсети — показывается в тултипе статус-бара и кнопки
+      TSPU.last = 'детализация: ' + res.map((r) => r.p + ' — ' + (r.st === 'cut' ? 'ОБРЕЗАН (заморозка)' : r.st === 'dead' ? 'недоступен' : ('прошёл' + (r.code ? ' (HTTP ' + r.code + ')' : '')))).join('; ');
+      let msg;
+      const okList = res.filter((r) => r.st === 'ok').map((r) => r.p);
+      if (aliveN === 0) {
+        msg = 'Проверка доступности хостингов: ни один из 5 зарубежных хостингов не ответил — проверьте свою сеть и VPN. ' + TSPU.last;
+      } else if (cut.length >= 2) {
+        msg = 'Доступность зарубежных хостингов: НЕДОСТУПНЫ ПОЛНОСТЬЮ (обрыв после ~16-20 КБ): ' + cut.join(', ') + '. Сайты, хостящиеся на них, будут открываться не полностью: текст есть, а картинки, файлы и видео не догружаются. Решение: добавить такие сайты в VPN/прокси-лист роутера. Доступны: ' + (okList.join(', ') || 'никакие') + '. ' + TSPU.last;
+      } else if (cut.length === 1) {
+        msg = 'Доступность зарубежных хостингов: ' + cut[0] + ' отвечает на запросы, но передача данных обрывается после ~16-20 КБ — «заморозка» действует на эту подсеть. Сайты, хостящиеся на ' + cut[0] + ', будут открываться не полностью. Доступны: ' + (okList.join(', ') || 'никакие') + '. Повторите тест — результат должен повториться (если нет — хост просто был медленным в тот момент). ' + TSPU.last;
+      } else {
+        msg = 'Доступность зарубежных хостингов: все ' + aliveN + ' проверенных хостингов доступны, обрывов передачи нет — «заморозка» у вашего провайдера не применяется. ' + TSPU.last;
+      }
+      statusMsg = ''; // результат — в карточке, не в статус-строке
+      if (showResultFn) showResultFn(msg);
+    } finally {
+      TSPU.busy = false;
+      renderSoon();
     }
-    statusMsg = ''; // результат — в карточке, не в статус-строке
-    if (showResultFn) showResultFn(msg);
-    renderSoon();
   };
 
-  // ────────────────── DNS-OVER-HTTPS (узнать IP домена) ──────────────────
+  // ────────────────── DNS-OVER-HTTPS (узнать IP домена + NXDOMAIN + AAAA SSRF) ──────────────────
   const dohQuery = async (host) => {
+    let nxdomain = false, hasPrivateV6 = false;
     for (const base of CFG.doh) {
       try {
         const hdr = base.includes('cloudflare') ? { accept: 'application/dns-json' } : {};
         const txt = await gmText(base + '?name=' + encodeURIComponent(host) + '&type=A', 8000, hdr, 128 * 1024);
         const j = readJson(txt);
-        if (!j || !Array.isArray(j.Answer)) continue;
-        const ans = j.Answer.slice(0, 20).filter((a) => a && a.type === 1 && ip2int(a.data) !== null).map((a) => String(a.data));
-        if (ans.length) return [...new Set(ans)];
+        if (!j) continue;
+        if (j.Status === 3) { nxdomain = true; return { ips: [], nxdomain: true, hasPrivateV6: false }; }
+        const ans = Array.isArray(j.Answer)
+          ? j.Answer.slice(0, 20).filter((a) => a && a.type === 1 && ip2int(a.data) !== null).map((a) => String(a.data))
+          : [];
+        if (ans.length) return { ips: [...new Set(ans)], nxdomain: false, hasPrivateV6: false };
+        // Нет A-записей — проверяем AAAA для защиты от IPv6 SSRF
+        try {
+          const t6 = await gmText(base + '?name=' + encodeURIComponent(host) + '&type=AAAA', 5000, hdr, 64 * 1024);
+          const j6 = readJson(t6);
+          if (j6 && j6.Status === 3) return { ips: [], nxdomain: true, hasPrivateV6: false };
+          if (j6 && Array.isArray(j6.Answer)) {
+            const v6 = j6.Answer.slice(0, 20).filter((a) => a && a.type === 28 && typeof a.data === 'string').map((a) => a.data.trim());
+            if (v6.some(isPrivateHost)) { hasPrivateV6 = true; return { ips: [], nxdomain: false, hasPrivateV6: true }; }
+          }
+        } catch {}
+        return { ips: [], nxdomain: false, hasPrivateV6 };
       } catch {}
     }
-    return [];
+    return { ips: [], nxdomain, hasPrivateV6 };
   };
 
   // ────────────────── ЖИВЫЕ ПРОБЫ ──────────────────
-  // Возвращает {kind:'ok'|'err'|'timeout'|'abort', status, loaded, ms, sustained, silentMs}
-  //   sustained — устойчивая скорость (Б/с) ПОСЛЕ первых slowSkipBytes, окно ≥0.5с;
-  //   TTFB и «сервер думает» в скорость не попадают. null = не измерить (мало данных).
-  //   silentMs — сколько миллисекунд до конца не было ни одного байта (детект «встало»).
+  // Возвращает {kind:'ok'|'ok_cap'|'err'|'timeout'|'abort', status, loaded, ms, sustained, silentMs, resp, respLen, finalUrl}
   const probeUrl = (url, method) => new Promise((res) => {
-    let loaded = 0, t0 = 0, done = false, ctrl = null, guard = 0;
+    let loaded = 0, t0 = 0, done = false, ctrl = null, guard = 0, hitMax = false;
     let anchorB = -1, anchorT = 0, lastBumpT = 0;
     t0 = performance.now(); lastBumpT = t0;
     const finish = (o) => {
@@ -1368,8 +1607,8 @@
       res(Object.assign({ loaded, ms: performance.now() - t0, sustained, silentMs: performance.now() - lastBumpT }, o));
     };
     guard = setTimeout(() => {
-      try { if (ctrl && typeof ctrl.abort === 'function') ctrl.abort(); } catch {}
       finish({ kind: 'timeout' });
+      try { if (ctrl && typeof ctrl.abort === 'function') ctrl.abort(); } catch {}
     }, CFG.probeTimeoutMs + 1500);
     try {
       ctrl = GM_xmlhttpRequest({
@@ -1378,51 +1617,78 @@
           if (e && e.loaded > loaded) {
             loaded = e.loaded; lastBumpT = performance.now();
             if (anchorB < 0 && loaded >= CFG.slowSkipBytes) { anchorB = loaded; anchorT = lastBumpT; }
-            if (loaded >= CFG.probeMaxBody && ctrl) { try { if (typeof ctrl.abort === 'function') ctrl.abort(); } catch {} }
+            if (loaded >= CFG.probeMaxBody && ctrl && !hitMax) {
+              hitMax = true;
+              try { if (typeof ctrl.abort === 'function') ctrl.abort(); } catch {}
+            }
           }
         },
-        onload: (r) => finish({ kind: 'ok', status: r.status, resp: (r.responseText || '').slice(0, 4000) }),
+        onload: (r) => {
+          const full = (r && typeof r.responseText === 'string') ? r.responseText : '';
+          finish({ kind: 'ok', status: r.status, resp: full.slice(0, 4000), respLen: full.length, finalUrl: (r && typeof r.finalUrl === 'string') ? r.finalUrl : '' });
+        },
         onerror: (e) => finish({ kind: 'err', err: String((e && e.error) || '') }),
         ontimeout: () => finish({ kind: 'timeout' }),
-        onabort: () => finish({ kind: 'abort' }),
+        onabort: () => finish({ kind: hitMax ? 'ok_cap' : 'abort' }),
       });
     } catch (e) { finish({ kind: 'err', err: String(e) }); }
   });
 
+  const isProbeOk = (p) => !!(p && (p.kind === 'ok' || p.kind === 'ok_cap'));
+  const STUB_HOST_RE = /(?:^|\.)(?:warning\.rt\.ru|zapret-info\.|rkn\.|blocked\.|block\.|stub\.)/i;
+  const STUB_BODY_RE = /(?:ограничен доступ|заблокирова|запрещ[её]н|роскомнадзор|roskomnadzor|blocked by (?:rkn|roskomnadzor))/i;
+  const isStubResponse = (p, host) => {
+    if (!p || p.kind !== 'ok') return false;
+    if (p.finalUrl) {
+      try {
+        const fh = new URL(p.finalUrl).hostname.toLowerCase();
+        if (fh && fh !== host && getRoot(fh) !== getRoot(host) && STUB_HOST_RE.test(fh)) return true;
+      } catch {}
+    }
+    const len = typeof p.respLen === 'number' ? p.respLen : (p.resp ? p.resp.length : 0);
+    return p.status === 200 && p.resp && len < 15000 && STUB_BODY_RE.test(p.resp.slice(0, 3000));
+  };
+
   // сетевой вердикт → бейдж {текст, цвет}; 'reg'/'regip' — только реестр без живой пробы
   const KIND_META = {
-    ok:      { t: 'OK',      c: '#3fb950' },
-    dpi:     { t: 'DPI',     c: '#f85149' },
-    ip:      { t: 'IP',      c: '#f85149' },
-    partial: { t: '16-20КБ', c: '#d29922' },
-    stub:    { t: 'стаб-страница', c: '#d29922' },
-    tear:    { t: 'обрыв',   c: '#d29922' },
-    slow:    { t: 'медленно', c: '#d29922' },
-    reg:     { t: 'в реестре', c: '#a371f7' },
-    regip:   { t: 'IP-реестр', c: '#a371f7' },
-    skip:    { t: 'пропущено', c: '#8b949e' },
+    ok:       { t: 'OK',           c: '#3fb950' },
+    dpi:      { t: 'DPI',          c: '#f85149' },
+    ip:       { t: 'IP',           c: '#f85149' },
+    partial:  { t: '16-20КБ',      c: '#d29922' },
+    stub:     { t: 'стаб-страница', c: '#d29922' },
+    geo451:   { t: 'геоблок 451',  c: '#d29922' },
+    tear:     { t: 'обрыв',        c: '#d29922' },
+    slow:     { t: 'медленно',     c: '#d29922' },
+    reg:      { t: 'в реестре',    c: '#a371f7' },
+    regip:    { t: 'IP-реестр',    c: '#a371f7' },
+    nxdomain: { t: 'нет DNS',      c: '#8b949e' },
+    skip:     { t: 'пропущено',    c: '#8b949e' },
   };
-  const classify = (p1, p2, regDom, regIp, ips) => {
+  const classify = (p1, p2, regDom, regIp, ips, doh) => {
+    if (doh && doh.nxdomain) return { blocked: false, primary: 'nxdomain', tag: 'домен не существует (NXDOMAIN)' };
     if (!p1 && !p2) return { blocked: false, primary: 'skip', tag: 'нет данных живой пробы' };
     const parts = [];
-    if (regDom) parts.push({ k: 'reg', b: true, t: 'домен в реестре блокировок' });
+    if (regDom) parts.push({ k: 'reg', b: false, reg: true, t: 'домен в реестре блокировок' });
     if (regIp) {
       const hit = (ips || []).filter(ipInReg).slice(0, 2).join(', ');
-      parts.push({ k: 'regip', b: true, t: 'IP-подсеть в реестре' + (hit ? ' (' + hit + ')' : '') });
+      parts.push({ k: 'regip', b: false, reg: true, t: 'IP-подсеть в реестре' + (hit ? ' (' + hit + ')' : '') });
     }
-    const okP2 = p2 && (p2.kind === 'ok' || p2.kind === 'abort');
+    const okP1 = isProbeOk(p1);
+    const okP2 = isProbeOk(p2);
     const maxLoaded = Math.max(p1 ? p1.loaded : 0, p2 ? p2.loaded : 0);
     const kb = (n) => Math.round(n / 1024);
     const rate = (p) => (p && p.sustained !== null ? ' · ~' + Math.round(p.sustained / 1024) + 'КБ/с' : '');
-    if (p1 && (p1.kind === 'ok' || p1.kind === 'abort')) {
-      if (p1.sustained !== null && p1.sustained < CFG.slowBytesPerSec && p1.loaded >= CFG.slowMinBytes) {
-        parts.push({ k: 'slow', b: true, t: 'замедление (~' + Math.round(p1.sustained / 1024) + 'КБ/с устойчиво)' });
+    if (okP1) {
+      if (p1.kind === 'ok' && p1.status === 451) {
+        parts.push({ k: 'geo451', b: true, t: 'доступ ограничен сайтом (HTTP 451)' });
+      } else {
+        if (p1.sustained !== null && p1.sustained < CFG.slowBytesPerSec && p1.loaded >= CFG.slowMinBytes) {
+          parts.push({ k: 'slow', b: true, t: 'замедление (~' + Math.round(p1.sustained / 1024) + 'КБ/с устойчиво)' });
+        }
+        parts.push({ k: 'ok', b: false, t: (p1.kind === 'ok' ? 'доступен (HTTP ' + p1.status + ')' : 'доступен') + rate(p1) });
       }
-      parts.push({ k: 'ok', b: false, t: (p1.kind === 'ok' ? 'доступен (HTTP ' + p1.status + ')' : 'доступен') + rate(p1) });
-    } else if (okP2) {
-      parts.push({ k: 'dpi', b: true, t: 'HTTPS не отвечает/сброшен, HTTP отвечает — похоже на DPI по SNI (или нет TLS)' + rate(p2) });
     } else if (p1 && p1.kind === 'timeout' && p1.loaded > 0) {
-      // байты шли, но за таймаут не докачались: медленно или «встало» — НЕ «полная блокировка»
+      // байты шли по HTTPS, но за таймаут не докачались: проверяем ДО okP2, т.к. TLS уже прошёл
       if (p1.silentMs > CFG.stallSilentMs) {
         parts.push({ k: 'partial', b: true, t: 'встало после ~' + kb(p1.loaded) + 'КБ — частичная блокировка/обрыв' });
       } else {
@@ -1432,13 +1698,17 @@
       parts.push({ k: 'partial', b: true, t: 'обрыв после ~' + kb(maxLoaded) + 'КБ — частичная блокировка (16-20КБ)' });
     } else if (maxLoaded > CFG.partialMax && ((p1 && p1.kind === 'err') || (p2 && p2.kind === 'err'))) {
       parts.push({ k: 'tear', b: true, t: 'обрыв после ' + kb(maxLoaded) + 'КБ' + rate(p1 || p2) });
+    } else if (okP2) {
+      parts.push({ k: 'dpi', b: true, t: 'HTTPS не отвечает/сброшен, HTTP отвечает — похоже на DPI по SNI (или нет TLS)' + rate(p2) });
     } else if (p1 && p1.kind === 'timeout' && (!p2 || p2.kind === 'timeout')) {
       parts.push({ k: 'ip', b: true, t: 'нет ответа (0 байт) — похоже на полную блокировку по IP' });
+    } else if (p1 && p1.kind === 'abort' && (!p2 || p2.kind === 'abort')) {
+      parts.push({ k: 'tear', b: true, t: 'запрос прерван (0 байт)' });
     } else {
       parts.push({ k: 'dpi', b: true, t: 'сброс соединения — похоже на DPI' });
     }
     // первичный сетевой вердикт приоритетнее «сервисных» пометок реестра
-    const NET_ORDER = ['dpi', 'ip', 'partial', 'tear', 'slow', 'ok'];
+    const NET_ORDER = ['dpi', 'ip', 'partial', 'geo451', 'tear', 'slow', 'ok'];
     const net = parts.map((p) => p.k).find((k) => NET_ORDER.includes(k));
     const primary = net || parts.map((p) => p.k).find((k) => k === 'reg' || k === 'regip') || 'reg';
     return { blocked: parts.some((p) => p.b), primary, tag: parts.map((p) => p.t).join(' · ') };
@@ -1455,39 +1725,40 @@
       const regDom = domInReg(host);
       const skip = (tag) => { st.status = { blocked: false, primary: 'skip', tag }; };
       if (isPrivateHost(host)) { skip('пропущено: локальное/служебное имя'); return; }
-      const ips = hasGM ? await dohQuery(host) : [];
-      // SSRF-защита: если домен резолвится в локальную/приватную сеть — не отправляем к нему живые пробы
-      if (ips.some(isPrivateHost)) { skip('пропущено: домен указывает на локальный/приватный IP'); return; }
-      await geoLookup(ips);
+      const doh = hasGM ? await dohQuery(host) : { ips: [], nxdomain: false, hasPrivateV6: false };
+      if (doh.nxdomain) { st.ips = []; st.ms = null; st.status = classify(null, null, regDom, false, [], doh); return; }
+      const ips = doh.ips || [];
+      // SSRF-защита (IPv4 + IPv6 AAAA): если домен резолвится в локальную/приватную сеть — не шлём живые пробы
+      if (doh.hasPrivateV6 || ips.some(isPrivateHost)) { skip('пропущено: домен указывает на локальный/приватный IP'); return; }
+      // Гео IP запускаем параллельно с живой пробой (и только без Clash API) — не тормозим старт пробы на 120мс
+      const geoP = !ROUTE.ok ? geoLookup(ips) : null;
       st.ips = ips;
-      st.geo = (ips.map((ip) => geoGet(ip)).find((c) => c) || '');
       st.ms = null;
       const regIp = ips.some(ipInReg);
       const p1 = hasGM ? await probeUrl('https://' + host + '/') : null;
       let p2 = null;
-      if (p1 && p1.kind !== 'ok' && p1.kind !== 'abort') p2 = await probeUrl('http://' + host + '/');
-      st.status = classify(p1, p2, regDom, regIp, ips);
+      // HTTP-пробу шлём только если по HTTPS не пришло ни байта (иначе TLS уже прошёл — лишний HTTP ломает вердикт 16-20КБ)
+      if (p1 && !isProbeOk(p1) && p1.loaded === 0) p2 = await probeUrl('http://' + host + '/');
+      if (geoP) await geoP;
+      st.geo = !ROUTE.ok ? (ips.map((ip) => geoGet(ip)).find((c) => c) || '') : '';
+      st.status = classify(p1, p2, regDom, regIp, ips, doh);
       if (p1) st.ms = Math.round(p1.ms);
-      // заглушка провайдера: маленький 200-ответ с явными маркерами блокировки (rkn-block-checker)
-      if (p1 && p1.kind === 'ok' && p1.status === 200 && p1.resp && p1.resp.length < 15000 &&
-          /(?:ограничен доступ|заблокирова|запрещ[её]н|роскомнадзор|roskomnadzor|blocked by (?:rkn|roskomnadzor))/i.test(p1.resp.slice(0, 3000))) {
+      // заглушка провайдера: маленький 200-ответ с маркерами блокировки ИЛИ редирект на домен заглушки
+      if (isStubResponse(p1, host) || (!isProbeOk(p1) && isStubResponse(p2, host))) {
         st.status.primary = 'stub';
         st.status.blocked = true;
         st.status.tag += ' · провайдер отдаёт заглушку вместо сайта';
       }
-      // Автоматический POST 64КБ на каждый живой домен убран: «Проверить» больше не шлёт
-      // исходящий трафик на произвольные чужие хосты. Подтверждение заморозки — отдельная
-      // кнопка «Доступность хостингов» (фиксированные 5 хостов, только по клику).
       // маршрут точно: наша проба сама создала соединение на роутере — читаем /connections
       if (ROUTE.ok && !paused) {
-        await new Promise((r) => setTimeout(r, CFG.route.probeDelayMs));
+        await new Promise((r) => setTimeout(r, Math.min(CFG.route.probeDelayMs, 400)));
         await pollRoute();
         const rt = matchRoute(host, ips);
         if (rt) { st.route = rt; st.routeT = Date.now(); }
       }
       // маршрут косвенно (Clash API не подключён): реестр+проба, затем латентность RU-целей
       if (!st.route && p1) {
-        const okHttps = p1.kind === 'ok' || p1.kind === 'abort';
+        const okHttps = isProbeOk(p1);
         if (regDom && okHttps) {
           st.route = { direct: false, via: 'прокси (косвенно: в реестре, но доступен)', rule: '', inferred: true };
         } else if (regDom) {
@@ -1500,13 +1771,14 @@
       }
     } catch (e) {
       st.err = 'ошибка проверки';
-    } finally { checking.delete(host); st.busy = false; renderSoon(); }
+    } finally { checking.delete(host); st.busy = false; scheduleSave(); renderSoon(); }
   };
 
   // ────────────────── ОЧЕРЕДЬ ПРОВЕРОК ──────────────────
   const queue = [];
   const queued = new Set();
   let running = false, stopReq = false, preparing = false;
+  const clearQueue = () => { queue.length = 0; queued.clear(); };
   const pushQueue = (h) => {
     if (typeof h !== 'string' || !h || queued.has(h) || checking.has(h)) return false;
     if (queue.length >= CFG.limits.queue) return false;
@@ -1524,27 +1796,29 @@
     };
     const n = Math.max(1, Math.min(CFG.probeConcurrency, queue.length || 1));
     await Promise.all(Array.from({ length: n }, worker));
+    if (stopReq) clearQueue();
     running = false; renderSoon();
   };
   const checkAll = async () => {
-    if (running || preparing) { stopReq = true; return; }
+    if (running || preparing) { stopReq = true; clearQueue(); renderSoon(); return; }
+    if (paused) { statusMsg = 'Сбор на паузе — нажмите «Продолжить» для проверки'; renderSoon(); setTimeout(() => { if (statusMsg === 'Сбор на паузе — нажмите «Продолжить» для проверки') { statusMsg = ''; renderSoon(); } }, 3000); return; }
     if (!hasGM) { statusMsg = 'Проверка недоступна: нужен Tampermonkey/Violentmonkey (GM_xmlhttpRequest)'; renderSoon(); return; }
     preparing = true; stopReq = false; renderSoon();
     try {
-      if (!REG.dom) {
+      if (!REG.dom || REG.domCount === 0) {
         statusMsg = '⏳ Загружаю списки реестра (первый раз ~10-20 МБ, кэш 12 ч)…'; renderSoon();
         await loadLists(false);
         statusMsg = ''; renderSoon();
       }
       if (stopReq || paused) return;
       // контрольные точки: известные незаблокированные RU-сервисы (методика MayersScott/rkn-block-checker) —
-      // если они не отвечают, значит сломана сеть/VPN, и все результаты проверки недостоверны
+      // предупреждаем только если не ответили ≥2 из 3 (один gosuslugi.ru часто недоступен при зарубежном VPN)
       const now = Date.now();
       if (!SANITY.t || now - SANITY.t > CFG.sanity.ttl) {
         statusMsg = 'Контрольные точки: проверяю ' + CFG.sanity.hosts.join(', ') + '…'; renderSoon();
         const res = await Promise.all(CFG.sanity.hosts.map(async (h) => {
           const p = await probeUrl('https://' + h + '/');
-          return { h, ok: p.kind === 'ok' || p.kind === 'abort' };
+          return { h, ok: isProbeOk(p) };
         }));
         SANITY.t = now;
         SANITY.ok = res.filter((r) => r.ok).map((r) => r.h);
@@ -1552,7 +1826,7 @@
         statusMsg = ''; renderSoon();
       }
       if (stopReq || paused) return;
-      if (SANITY.fail && SANITY.fail.length) {
+      if (SANITY.fail && SANITY.fail.length >= 2) {
         if (showResultFn) showResultFn('Контрольные точки недоступны (' + SANITY.fail.join(', ') + ') — проверка всё равно пройдёт, но результаты могут быть недостоверны. Проверьте свою сеть и VPN.');
         renderSoon();
       }
@@ -1606,6 +1880,7 @@
   // ────────────────── UI (только в верхнем фрейме) ──────────────────
   const initUI = () => {
     if (uiInited) return;
+    if (!document.documentElement || (typeof HTMLElement === 'function' && !(document.documentElement instanceof HTMLElement))) return;
     uiInited = true;
     let isOpen = false;
     try { isOpen = sessionStorage.getItem(SOPEN) === '1'; } catch {}
@@ -1689,8 +1964,8 @@
       if (hint) b.title = hint;
       try { b.setAttribute('aria-label', label || hint || 'кнопка'); } catch {}
       Object.assign(b.style, { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: 'var(--btn)', color: 'var(--txt)', border: '1px solid var(--border-soft)', borderRadius: '8px', padding: icon && !label ? '5px' : '4px 10px', cursor: 'pointer', font: 'inherit', fontSize: '11px', whiteSpace: 'nowrap', transition: 'background .12s ease' });
-      b.onmouseenter = () => { b.style.background = 'var(--btn-hover)'; };
-      b.onmouseleave = () => { b.style.background = 'var(--btn)'; };
+      b.onmouseenter = () => { if (b.getAttribute('data-active') !== '1') b.style.background = 'var(--btn-hover)'; };
+      b.onmouseleave = () => { if (b.getAttribute('data-active') !== '1') b.style.background = 'var(--btn)'; };
       return b;
     };
 
@@ -1708,11 +1983,21 @@
     box.id = '__dsnf3_box';
     Object.assign(box.style, { position: 'fixed', bottom: '14px', right: '14px', zIndex: 2147483647, width: '640px', maxWidth: 'calc(100vw - 20px)', maxHeight: 'calc(100vh - 24px)', display: 'none', flexDirection: 'column', overflow: 'hidden', background: blurOK ? 'var(--glass)' : 'var(--glass-solid)', backdropFilter: blurOK ? 'blur(24px) saturate(1.5)' : 'none', WebkitBackdropFilter: blurOK ? 'blur(24px) saturate(1.5)' : 'none', color: 'var(--txt)', border: '1px solid var(--border)', borderRadius: '16px', font: '12px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace', boxShadow: 'var(--shadow), inset 0 1px 0 var(--hl)', padding: '12px' });
 
+    // Изоляция клавиатурных событий: набор текста в поиске/настройках не должен триггерить хоткеи сайта (YouTube/Gmail/GitHub)
+    const stopKeyLeak = (e) => {
+      if (e && e.type === 'keydown' && e.altKey && e.shiftKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyD') return;
+      if (e && typeof e.stopPropagation === 'function') e.stopPropagation();
+    };
+    box.addEventListener('keydown', stopKeyLeak);
+    box.addEventListener('keyup', stopKeyLeak);
+    box.addEventListener('keypress', stopKeyLeak);
+
     // панель не должна вылезать за экран (например, при 125% зуме и открытом ⚙)
     const clampPanel = () => {
       try {
+        if (box.style.display === 'none') return;
         const r = box.getBoundingClientRect();
-        if (r.top < 8 || r.bottom > window.innerHeight - 8 || r.right > window.innerWidth - 4) {
+        if (r.top < 8 || r.left < 4 || r.bottom > window.innerHeight - 8 || r.right > window.innerWidth - 4) {
           box.style.top = Math.max(8, Math.min(r.top, window.innerHeight - r.height - 8)) + 'px';
           box.style.left = Math.max(4, Math.min(r.left, window.innerWidth - r.width - 4)) + 'px';
           box.style.right = 'auto';
@@ -1741,7 +2026,10 @@
         '--chip': 'rgba(255,255,255,.08)', '--bad': '#ff7b72', '--badbg': 'rgba(248,81,73,.10)',
         '--hl': 'rgba(255,255,255,.10)', '--shadow': '0 16px 48px rgba(0,0,0,.5)',
       };
-      for (const el of [pill, box]) for (const [k, v] of Object.entries(V)) el.style.setProperty(k, v);
+      for (const el of [pill, box]) {
+        el.style.colorScheme = L ? 'light' : 'dark';
+        for (const [k, v] of Object.entries(V)) el.style.setProperty(k, v);
+      }
       themeBtn.title = 'Тема: ' + (theme === 'auto' ? 'как у системы' : theme === 'dark' ? 'тёмная' : 'светлая') + ' (клик — переключить)';
     };
 
@@ -1823,6 +2111,9 @@
         box.style.transition = 'opacity .15s ease';
         box.onmouseenter = () => { box.style.opacity = '1'; };
         box.onmouseleave = () => { box.style.opacity = String(UI_CFG.panelOp / 100); };
+      } else {
+        box.onmouseenter = null;
+        box.onmouseleave = null;
       }
     };
 
@@ -1859,6 +2150,19 @@
     // визуальная маскировка вместо type="password", чтобы менеджеры паролей не автозаполняли поля на сайтах
     Object.assign(secIn.style, { display: 'block', width: '100%', boxSizing: 'border-box', background: 'var(--list)', border: '1px solid var(--border-soft)', borderRadius: '8px', color: 'var(--txt)', font: 'inherit', fontSize: '11px', padding: '5px 8px', marginBottom: '6px', webkitTextSecurity: 'disc' });
     const applyBtn = mkBtn('Подключить', 'Проверить адрес и подключиться');
+    const clearSecBtn = mkBtn('Сбросить секрет', 'Удалить сохранённый секрет Clash API');
+    const syncSecUi = () => {
+      secIn.placeholder = savedSecret ? 'секрет задан — оставьте пустым, чтобы не менять' : 'секрет (если задан на роутере)';
+      clearSecBtn.style.display = savedSecret ? 'inline-flex' : 'none';
+    };
+    syncSecUi();
+    clearSecBtn.onclick = () => {
+      savedSecret = ''; ROUTE.secret = ''; secIn.value = '';
+      const cur = gmGet('__dsnf3_route', null);
+      if (cur && typeof cur === 'object') gmSet('__dsnf3_route', { url: cur.url || '', secret: '' });
+      syncSecUi();
+      setStat.textContent = 'Секрет сброшен';
+    };
     const setStat = document.createElement('span');
     Object.assign(setStat.style, { fontSize: '10px', color: 'var(--muted)', marginLeft: '6px' });
     applyBtn.onclick = async () => {
@@ -1870,15 +2174,15 @@
         if (res.ok) {
           savedSecret = ROUTE.secret;
           secIn.value = ''; // секрет не остаётся в DOM
-          secIn.placeholder = savedSecret ? 'секрет задан — оставьте пустым, чтобы не менять' : 'секрет (если задан на роутере)';
+          syncSecUi();
           echoCheck(true);
         }
         setStat.textContent = res.msg;
       } finally { applyBtn.disabled = false; render(); }
     };
     const srow = document.createElement('div');
-    Object.assign(srow.style, { display: 'flex', alignItems: 'center', gap: '4px' });
-    srow.append(applyBtn, setStat);
+    Object.assign(srow.style, { display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' });
+    srow.append(applyBtn, clearSecBtn, setStat);
     const clashHint = document.createElement('div');
     clashHint.textContent = 'Секрет хранится только в хранилище менеджера скриптов и не показывается сайту. Подключение разрешено только к локальным адресам (127.0.0.1, 192.168.x.x, 10.x, 172.16–31.x).';
     Object.assign(clashHint.style, { fontSize: '10px', color: 'var(--muted)', marginTop: '4px' });
@@ -1968,7 +2272,7 @@
         savedSecret = saved && typeof saved.secret === 'string' ? saved.secret : '';
         urlIn.value = (saved && typeof saved.url === 'string' && saved.url) || (ROUTE.base || '');
         secIn.value = ''; // сохранённый секрет не кладём в DOM
-        secIn.placeholder = savedSecret ? 'секрет задан — оставьте пустым, чтобы не менять' : 'секрет (если задан на роутере)';
+        syncSecUi();
         try { igTa.value = String(gmGet('__dsnf3_ignore', '') || ''); } catch {}
         lmSel.value = LINKMODE;
         // сеть трогаем только по явному открытию настроек, а не на каждой странице
@@ -2030,6 +2334,7 @@
       hLine('● 16-20КБ — обрыв после ~16-20КБ, «частичная» блокировка страницы'),
       hLine('● обрыв — соединение оборвалось после большого объёма'),
       hLine('● медленно — похоже на замедление (троттлинг)'),
+      hLine('● геоблок 451 — сайт сам ограничил доступ (HTTP 451) · ● нет DNS — домен не существует (NXDOMAIN)'),
       hLine('В подробностях под строкой: «домен в реестре блокировок», «IP-подсеть в реестре» (хостинг типа Hetzner/Cloudflare).'),
       hLine('HTTP 403/405 у некоторых сайтов — это анти-бот проверка, а не блокировка (так отвечают даже там, где не заблокированы).'),
       hSec('Про «заморозку» (обрыв после 16-20 КБ)'),
@@ -2078,8 +2383,9 @@
     resX.onclick = () => { resBar.style.display = 'none'; };
     resBar.append(resTxt, resX);
 
-    // копирование в буфер (Clipboard API + запасной textarea); feedback — в статус-строке
+    // копирование в буфер (GM_setClipboard → Clipboard API → запасной textarea)
     const copyText = async (text) => {
+      if (gmClip(text)) return true;
       try { await navigator.clipboard.writeText(text); return true; } catch {}
       try {
         const ta = document.createElement('textarea');
@@ -2193,6 +2499,7 @@
       }
       if (r.click) row.onclick = () => {
         if (!hasGM) return;
+        if (paused) { flashStatus('Сбор на паузе — нажмите «Продолжить» для проверки'); return; }
         if (!pushQueue(r.click)) { flashStatus('Домен уже проверяется или очередь заполнена'); return; }
         loadLists(false).then(() => runChecks());
       };
@@ -2210,13 +2517,16 @@
           const parts = [];
           let danger = !!(s.status && s.status.blocked && s.route && s.route.direct);
           if (danger) parts.push('заблокирован и НЕ в прокси — добавьте в прокси-лист роутера');
-          if (s.route) parts.push(s.route.direct ? 'напрямую' + (s.route.inferred ? '?' : '') + (s.route.rule ? ' [' + s.route.rule + ']' : '') : 'через прокси' + (s.route.inferred ? '?' : '') + ': ' + s.route.via);
+          if (s.route) {
+            if (s.route.rejected) parts.push('отклонён роутером: ' + s.route.via + (s.route.rule ? ' [' + s.route.rule + ']' : ''));
+            else parts.push(s.route.direct ? 'напрямую' + (s.route.inferred ? '?' : '') + (s.route.rule ? ' [' + s.route.rule + ']' : '') : 'через прокси' + (s.route.inferred ? '?' : '') + ': ' + s.route.via);
+          }
           const ct = chbTag(s);
           if (ct) parts.push(ct);
           if (s.err) parts.push(s.err);
           if (s.status) parts.push(s.status.tag);
           const blocked = !!(s.status && s.status.blocked);
-          const skipped = !!(s.status && s.status.primary === 'skip');
+          const neutral = !!(s.status && (s.status.primary === 'skip' || s.status.primary === 'nxdomain'));
           let badge = null;
           if (danger) badge = { t: 'не в прокси', c: '#f85149' };
           else if (s.status && s.status.primary && Object.prototype.hasOwnProperty.call(KIND_META, s.status.primary)) badge = { t: KIND_META[s.status.primary].t, c: KIND_META[s.status.primary].c };
@@ -2228,7 +2538,7 @@
             tag: parts.join(' · '),
             blocked,
             danger,
-            st: (blocked || danger) ? 'bad' : (s.status && !s.status.blocked && !skipped ? 'ok' : 'none'),
+            st: (blocked || danger) ? 'bad' : (s.status && !s.status.blocked && !neutral ? 'ok' : 'none'),
             ms: s.ms || null,
             linkOnly: !rec.net,
             busy: !!s.busy,
@@ -2246,8 +2556,8 @@
           if (!e) { e = { host: r, subs: 0, blocked: 0, checked: 0, prox: 0, direct: 0 }; map.set(r, e); }
           e.subs++;
           const s = info.get(h);
-          if (s && s.status && s.status.primary !== 'skip') { e.checked++; if (s.status.blocked) e.blocked++; }
-          if (s && s.route) { if (s.route.direct) e.direct++; else e.prox++; }
+          if (s && s.status && s.status.primary !== 'skip' && s.status.primary !== 'nxdomain') { e.checked++; if (s.status.blocked) e.blocked++; }
+          if (s && s.route && !s.route.rejected) { if (s.route.direct) e.direct++; else e.prox++; }
         }
         for (const e of map.values()) {
           const parts = [];
@@ -2279,7 +2589,7 @@
       if (running) return 'Проверка: осталось ' + queue.length + '…';
       if (preparing) return 'Подготовка проверки… (клик по «Стоп» отменит)';
       if (REG.loading) return 'Загрузка списков реестра…';
-      if (SANITY.t && SANITY.fail && SANITY.fail.length) return 'Контрольные точки недоступны (' + SANITY.fail.join(', ') + ') — результаты могут быть недостоверны';
+      if (SANITY.t && SANITY.fail && SANITY.fail.length >= 2) return 'Контрольные точки недоступны (' + SANITY.fail.join(', ') + ') — результаты могут быть недостоверны';
       if (REG.t) return 'Реестр: ' + REG.domCount.toLocaleString('ru-RU') + ' дом., ' + REG.netCount.toLocaleString('ru-RU') + ' подсетей · от ' + new Date(REG.t).toLocaleString('ru-RU');
       if (REG.err) return REG.err + ' — проверка только живыми пробами';
       if (!hasGM) return 'GM_xmlhttpRequest недоступен — проверка блокировок не работает';
@@ -2330,6 +2640,7 @@
       pillDot.style.background = badN ? '#f85149' : '#3fb950';
       checkBtn.textContent = (running || preparing) ? 'Стоп (' + queue.length + ')' : 'Проверить';
       pauseBtn.textContent = paused ? 'Продолжить' : 'Пауза';
+      pauseBtn.setAttribute('data-active', paused ? '1' : '0');
       pauseBtn.style.background = paused ? 'var(--accent)' : 'var(--btn)';
       pauseBtn.style.color = paused ? '#fff' : 'var(--txt)';
       chipAll.textContent = 'Все · ' + all.length;
@@ -2345,6 +2656,7 @@
       chipNet.style.color = linkOnly ? '#fff' : 'var(--txt)';
       help.style.display = showHelp ? 'block' : 'none';
       list.style.display = showHelp ? 'none' : 'block';
+      helpBtn.setAttribute('data-active', showHelp ? '1' : '0');
       helpBtn.style.background = showHelp ? 'var(--accent)' : 'var(--btn)';
       helpBtn.style.color = showHelp ? '#fff' : 'var(--txt)';
       const sig = JSON.stringify([rootOnly, statusMsg, running, preparing, paused, hostLimitHit, queue.length, REG.t, REG.err, viewFilter, showHelp, linkOnly, query, all.length, badN, okN, rows.map((r) => [r.host, r.badge && r.badge.t, r.tag, r.blocked, r.busy])]);
@@ -2400,6 +2712,15 @@
         if (UI_CFG.pos === 'corner') { // предсказуемое место по умолчанию
           box.style.left = ''; box.style.top = '';
           box.style.right = '14px'; box.style.bottom = '14px';
+        } else if (UI_CFG.pos === 'remember') {
+          try {
+            const p = gmGet('__dsnf3_pos', null);
+            if (p && typeof p.x === 'number' && typeof p.y === 'number') {
+              box.style.left = Math.max(4, Math.min(p.x, window.innerWidth - 100)) + 'px';
+              box.style.top = Math.max(8, Math.min(p.y, window.innerHeight - 60)) + 'px';
+              box.style.right = 'auto'; box.style.bottom = 'auto';
+            }
+          } catch {}
         }
         requestAnimationFrame(clampPanel); // в любом случае — вписать в экран
       }
@@ -2419,21 +2740,27 @@
     helpBtn.onclick = () => { showHelp = !showHelp; render(); };
     themeBtn.onclick = () => { theme = theme === 'auto' ? 'dark' : theme === 'dark' ? 'light' : 'auto'; try { gmSet(THEME_KEY, theme); } catch {} applyTheme(); };
     minBtn.onclick = () => { isOpen = false; setOpen(false); stopRoutePolling(); syncVisibility(); };
-    reloadBtn.onclick = () => { saveNow(); isOpen = true; setOpen(true); location.reload(); };
+    reloadBtn.onclick = () => { saveNow(true); isOpen = true; setOpen(true); location.reload(); };
     modeBtn.onclick = () => { rootOnly = !rootOnly; modeBtn.textContent = rootOnly ? 'Корневые' : 'Поддомены'; render(); };
     clearBtn.onclick = () => {
       stopReq = true;
       if (CHB.busy || chbQueue.length) cancelChb();
-      queue.length = 0; queued.clear();
+      clearQueue();
       if (saveTimer) { clearTimeout(saveTimer); saveTimer = 0; }
-      domains.clear(); info.clear(); hostLimitHit = false; lastSig = '';
-      gmDel(originKey()); // хранилище скрипта, недоступное странице
+      domains.clear(); info.clear(); hostLimitHit = false; lastSig = ''; dirtySave = false;
+      const now = Date.now();
+      sessionStart = now; // защита от воскрешения списка другой открытой вкладкой на pagehide
+      gmSet(originKey(), { v: 2, clearedAt: now, t: now, hosts: [], st: {} });
       try { sessionStorage.removeItem(SKEY); } catch {}
       render();
     };
+    let copyBtnTimer = 0;
     copyBtn.onclick = async () => {
-      if (await copyText(getListText())) { copyBtn.textContent = 'Готово ✓'; setTimeout(() => { copyBtn.textContent = 'Список'; }, 1200); }
-      else flashStatus('Не удалось скопировать список');
+      if (await copyText(getListText())) {
+        copyBtn.textContent = 'Готово ✓';
+        clearTimeout(copyBtnTimer);
+        copyBtnTimer = setTimeout(() => { copyBtn.textContent = 'Список'; copyBtnTimer = 0; }, 1200);
+      } else flashStatus('Не удалось скопировать список');
     };
     checkBtn.onclick = () => { checkAll(); };
     pauseBtn.onclick = () => {
